@@ -50,9 +50,11 @@ _REQUEST_FIELDS = {
     "inherit_context",
     "pausable",
     "preemption_timeout",
+    "sharing",
 }
 # Request fields that only a generic task accepts.
 _GENERIC_FIELDS = ("parent", "inherit_context", "pausable", "preemption_timeout")
+_SHARING_FIELDS = ("title", "logs", "config")
 _TASK_KINDS = {"command", "shell", "experiment", "generic"}
 # The fork's prefer_gpu_topology values that take effect; false and null are off.
 _GPU_TOPOLOGY_PREFERENCES = ("soft", "strong")
@@ -340,6 +342,7 @@ class ComputeService:
         code_revision = request.get("code_revision")
         if code_revision is not None and not isinstance(code_revision, str):
             raise ValidationError("code_revision must be a string or null")
+        sharing = self._resolve_sharing(request)
         requested_name = request.get("name")
         requested_description = request.get("description")
         if requested_name is not None:
@@ -494,6 +497,19 @@ class ComputeService:
                     ),
                 }
             )
+        if sharing is not None:
+            advisories.append(
+                {
+                    "code": "job_sharing_after_launch",
+                    "message": (
+                        "Sharing is applied right after the task is created (Determined stamps "
+                        "new jobs with cluster and user defaults first). If cluster or user "
+                        "defaults are public, there is a brief window before the update takes "
+                        "effect; set new-job defaults in Determined to avoid any window."
+                    ),
+                }
+            )
+            self._append_title_hides_advisory(advisories, sharing)
         result = {
             "kind": kind,
             "name": name,
@@ -508,7 +524,80 @@ class ComputeService:
             result["task_options"] = {
                 key: task_options[key] for key in ("parent", "inherit_context", "pausable")
             }
+        # Only plans with sharing overrides carry this key.
+        if sharing is not None:
+            result["sharing"] = dict(sharing)
         return result
+
+    def _resolve_sharing(self, request: Mapping[str, Any]) -> Optional[Dict[str, bool]]:
+        """Merge optional request sharing overrides on top of profile defaults."""
+        base = self.profile.sharing_defaults() or {}
+        if "sharing" not in request:
+            return dict(base) if base else None
+        raw = request["sharing"]
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise ValidationError("sharing must be an object or null")
+        unknown = set(raw) - set(_SHARING_FIELDS)
+        if unknown:
+            raise ValidationError(f"sharing has unknown fields: {sorted(unknown)}")
+        if not raw:
+            raise ValidationError(
+                "sharing must set at least one of title, logs, or config, or be null"
+            )
+        merged = dict(base)
+        for field in _SHARING_FIELDS:
+            if field not in raw:
+                continue
+            value = raw[field]
+            if value is None:
+                merged.pop(field, None)
+            elif isinstance(value, bool):
+                merged[field] = value
+            else:
+                raise ValidationError(f"sharing.{field} must be a boolean or null")
+        if not merged:
+            return None
+        return {field: merged[field] for field in _SHARING_FIELDS if field in merged}
+
+    @staticmethod
+    def _validate_sharing_patch(
+        *,
+        title: Any = None,
+        logs: Any = None,
+        config: Any = None,
+    ) -> Dict[str, bool]:
+        patch: Dict[str, bool] = {}
+        for field, value in (("title", title), ("logs", logs), ("config", config)):
+            if value is None:
+                continue
+            if not isinstance(value, bool):
+                raise ValidationError(f"{field} must be a boolean or null")
+            patch[field] = value
+        if not patch:
+            raise ValidationError("set at least one of title, logs, or config")
+        return patch
+
+    @staticmethod
+    def _append_title_hides_advisory(
+        advisories: List[Dict[str, Any]], sharing: Mapping[str, Any]
+    ) -> None:
+        if sharing.get("title") is False and (
+            sharing.get("logs") is True or sharing.get("config") is True
+        ):
+            if any(item.get("code") == "title_hides_logs_and_config" for item in advisories):
+                return
+            advisories.append(
+                {
+                    "code": "title_hides_logs_and_config",
+                    "message": (
+                        "Because title is hidden (false), Determined also blocks other "
+                        "non-admin users from reading this job's logs and config even when "
+                        "their own sharing flags are true."
+                    ),
+                }
+            )
 
     @staticmethod
     def _generic_options(request: Mapping[str, Any]) -> Dict[str, Any]:
@@ -763,10 +852,15 @@ class ComputeService:
         """
         plan = self.plan(request)
         kind = plan["kind"]
+        sharing = plan.get("sharing")
         if kind == "generic":
             # Refuse before anything is created when the master could not report the new
             # task's owner, since such a task could not be managed afterwards.
             self.client.require_generic_task_list()
+        if sharing is not None:
+            # Refuse before anything is created when the master lacks job privacy or forbids
+            # one of the requested sharing values.
+            self._require_sharing_allowed(sharing)
         launch_options = (
             self._generic_launch_options(plan["task_options"]) if kind == "generic" else None
         )
@@ -797,14 +891,79 @@ class ComputeService:
             "description": plan["description"],
             "state": _remote_state(entity),
             "submission_marker": marker,
-            "advisories": plan["advisories"],
+            "advisories": list(plan["advisories"]),
         }
         if kind == "shell" and isinstance(entity.get("reconnectCommand"), str):
             result["reconnect_command"] = entity["reconnectCommand"]
         warnings = entity.get("warnings") if launch_options is not None else None
         if isinstance(warnings, list) and warnings:
             result["warnings"] = warnings
+        if sharing is not None:
+            self._apply_launch_sharing(kind, remote_id, entity, sharing, result)
         return result
+
+    def _require_sharing_allowed(self, sharing: Mapping[str, bool]) -> None:
+        policy = self.client.get_job_privacy_policy()
+        for field in _SHARING_FIELDS:
+            if sharing.get(field) is True:
+                rule = policy.get(field) if isinstance(policy, Mapping) else None
+                if not isinstance(rule, Mapping) or not isinstance(rule.get("sharing_allowed"), bool):
+                    raise APIError(
+                        "Job privacy policy response is malformed", code="invalid_response"
+                    )
+                if not rule["sharing_allowed"]:
+                    raise ValidationError(
+                        f"sharing of {field} is forbidden by the cluster job privacy policy",
+                        code="sharing_forbidden",
+                    )
+
+    @staticmethod
+    def _job_id(entity: Mapping[str, Any]) -> str:
+        job_id = entity.get("jobId")
+        if not isinstance(job_id, str) or not job_id:
+            raise APIError(
+                "task reports no job ID, so its sharing cannot be managed",
+                code="invalid_response",
+            )
+        return job_id
+
+    def _apply_launch_sharing(
+        self,
+        kind: str,
+        remote_id: str,
+        entity: Optional[Mapping[str, Any]],
+        sharing: Mapping[str, bool],
+        result: Dict[str, Any],
+    ) -> None:
+        try:
+            job_id = entity.get("jobId") if isinstance(entity, Mapping) else None
+            if not isinstance(job_id, str) or not job_id:
+                fetched = self.client.get_task(kind, remote_id)
+                job_id = self._job_id(fetched)
+            applied = self.client.patch_job_sharing(job_id, **sharing)
+        except (APIError, ValueError) as exc:
+            result["sharing_applied"] = False
+            result["sharing"] = None
+            result["sharing_error"] = {
+                "code": getattr(exc, "code", "internal_error"),
+                "message": str(exc),
+                "retryable": bool(getattr(exc, "retryable", False)),
+            }
+            result["advisories"].append(
+                {
+                    "code": "sharing_not_applied",
+                    "message": (
+                        f"The {kind} was created, but applying sharing failed ({exc}). "
+                        "It may still have Determined's default sharing; call "
+                        f"compute_sharing_set(kind={kind!r}, id={result['id']!r}, ...) "
+                        "to apply sharing or compute_cancel to stop it."
+                    ),
+                }
+            )
+            return
+        result["sharing_applied"] = True
+        result["sharing"] = applied
+        self._append_title_hides_advisory(result["advisories"], applied)
 
     @classmethod
     def _launched_id(cls, kind: str, entity: Any) -> str:
@@ -858,20 +1017,25 @@ class ComputeService:
                 break
         if len(found) == 1:
             task = found[0]
-            return {
+            result = {
                 "kind": kind,
                 "id": task["id"],
                 "name": plan["name"],
                 "description": plan["description"],
                 "state": task.get("state"),
                 "submission_marker": marker,
-                "advisories": plan["advisories"],
+                "advisories": list(plan["advisories"]),
                 "confirmation": "lookup",
                 "note": (
                     "Determined's answer to the launch was lost; the task was found by its "
                     "submission marker."
                 ),
             }
+            sharing = plan.get("sharing")
+            if sharing is not None:
+                remote_id = self._canonical_id(kind, task["id"])
+                self._apply_launch_sharing(kind, remote_id, None, sharing, result)
+            return result
         error = self._uncertain(
             kind,
             marker,
@@ -881,6 +1045,7 @@ class ComputeService:
             completed=completed,
             found=found,
             lookup_error=lookup_error,
+            sharing_pending=plan.get("sharing") is not None,
         )
         raise error from exc
 
@@ -933,6 +1098,7 @@ class ComputeService:
         completed: int = 0,
         found: Sequence[Mapping[str, Any]] = (),
         lookup_error: Optional[str] = None,
+        sharing_pending: bool = False,
     ) -> SubmissionUncertainError:
         details: Dict[str, Any] = {"kind": kind, "submission_marker": marker}
         if found:
@@ -962,6 +1128,11 @@ class ComputeService:
                 "with its id. Otherwise tell the user that the submission is unconfirmed, give "
                 "them this marker and the exact compute_launch request to resubmit, and end "
                 "your turn; do not wait, poll indefinitely or resubmit on your own."
+            )
+        if sharing_pending:
+            next_step += (
+                " Requested sharing was not applied yet; if the task is found, call "
+                "compute_sharing_set(kind, id, ...) to apply it."
             )
         details["lookups"] = lookups
         if lookup_error is not None:
@@ -1495,6 +1666,48 @@ class ComputeService:
     def resume(self, kind: str, task_id: Any) -> Dict[str, Any]:
         """Resume a paused experiment or generic task."""
         return self._pause_control(kind, task_id, "resume")
+
+    def get_sharing(self, kind: str, task_id: Any) -> Dict[str, Any]:
+        """Return one owned task's job-sharing settings and the cluster policy."""
+        kind, remote_id, entity = self._owned(kind, task_id)
+        job_id = self._job_id(entity)
+        data = self.client.get_job_sharing(job_id)
+        sharing = data["sharing"]
+        policy = data["policy"]
+        advisories: List[Dict[str, Any]] = []
+        self._append_title_hides_advisory(advisories, sharing)
+        return {
+            **self._summary(kind, remote_id, entity),
+            "job_id": job_id,
+            "sharing": sharing,
+            "policy": policy,
+            "advisories": advisories,
+        }
+
+    def set_sharing(
+        self,
+        kind: str,
+        task_id: Any,
+        *,
+        title: Optional[bool] = None,
+        logs: Optional[bool] = None,
+        config: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Update one owned task's job-sharing settings; omitted fields stay unchanged."""
+        kind = self._task_kind(kind)
+        remote_id = self._canonical_id(kind, task_id)
+        patch = self._validate_sharing_patch(title=title, logs=logs, config=config)
+        kind, remote_id, entity = self._owned(kind, remote_id)
+        job_id = self._job_id(entity)
+        sharing = self.client.patch_job_sharing(job_id, **patch)
+        advisories: List[Dict[str, Any]] = []
+        self._append_title_hides_advisory(advisories, sharing)
+        return {
+            **self._summary(kind, remote_id, entity),
+            "job_id": job_id,
+            "sharing": sharing,
+            "advisories": advisories,
+        }
 
     def _pause_control(self, kind: str, task_id: Any, action: str) -> Dict[str, Any]:
         kind = self._task_kind(kind)

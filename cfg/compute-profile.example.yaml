@@ -25,6 +25,12 @@ defaults:
   image: "REPLACE_WITH_VERIFIED_IMAGE"
   pool: "REPLACE_WITH_VERIFIED_POOL"
   slots: 1
+  # Optional default per-job sharing applied right after launch (disabled when omitted).
+  # Requires Determined fork 0.44.0+; false hides from other non-admin users, true shares with all users.
+  # sharing:
+  #   title: false
+  #   logs: false
+  #   config: false
 
 # Advisory deployment convention. Determined itself does not guarantee this.
 shell_inactivity_seconds: 7200

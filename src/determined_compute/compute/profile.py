@@ -64,6 +64,34 @@ class SharedMount:
         return result
 
 
+_SHARING_FIELDS = ("title", "logs", "config")
+
+
+def _parse_default_sharing(value: Any) -> Optional[Tuple[Tuple[str, bool], ...]]:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValidationError("profile defaults.sharing must be an object or null")
+    unknown = set(value) - set(_SHARING_FIELDS)
+    if unknown:
+        raise ValidationError(
+            f"profile defaults.sharing has unknown fields: {sorted(unknown)}"
+        )
+    if not value:
+        raise ValidationError(
+            "profile defaults.sharing must set at least one of title, logs, or config, or be null"
+        )
+    items = []
+    for field in _SHARING_FIELDS:
+        if field not in value:
+            continue
+        setting = value[field]
+        if not isinstance(setting, bool):
+            raise ValidationError(f"profile defaults.sharing.{field} must be a boolean")
+        items.append((field, setting))
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class ComputeProfile:
     mounts: Tuple[SharedMount, ...]
@@ -71,6 +99,7 @@ class ComputeProfile:
     default_pool: str
     default_slots: int = 1
     shell_inactivity_seconds: Optional[int] = None
+    default_sharing: Optional[Tuple[Tuple[str, bool], ...]] = None
 
     @classmethod
     def from_file(cls, path: Any) -> "ComputeProfile":
@@ -111,7 +140,7 @@ class ComputeProfile:
         defaults = value.get("defaults")
         if not isinstance(defaults, Mapping):
             raise ValidationError("compute profile defaults must be an object")
-        defaults_unknown = set(defaults) - {"image", "pool", "slots"}
+        defaults_unknown = set(defaults) - {"image", "pool", "slots", "sharing"}
         if defaults_unknown:
             raise ValidationError(
                 f"profile defaults has unknown fields: {sorted(defaults_unknown)}"
@@ -119,6 +148,7 @@ class ComputeProfile:
         image = defaults.get("image")
         pool = defaults.get("pool")
         slots = defaults.get("slots", 1)
+        default_sharing = _parse_default_sharing(defaults.get("sharing"))
         if not isinstance(image, str) or not image:
             raise ValidationError("profile defaults.image must be a non-empty string")
         if not isinstance(pool, str) or not pool:
@@ -137,7 +167,12 @@ class ComputeProfile:
             default_pool=pool,
             default_slots=slots,
             shell_inactivity_seconds=timeout,
+            default_sharing=default_sharing,
         )
+
+    def sharing_defaults(self) -> Optional[Dict[str, bool]]:
+        """Return configured default job-sharing overrides, or None when disabled."""
+        return dict(self.default_sharing) if self.default_sharing is not None else None
 
     @staticmethod
     def _validate_non_overlapping_mounts(mounts: Iterable[SharedMount]) -> None:

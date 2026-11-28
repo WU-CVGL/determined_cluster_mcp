@@ -57,6 +57,7 @@ def answer(monkeypatch, response):
         return response
 
     monkeypatch.setattr(requests, "post", send)
+    monkeypatch.setattr(requests, "patch", send)
     monkeypatch.setattr(requests, "get", send)
     return calls
 
@@ -287,3 +288,14 @@ def test_the_mcp_error_reports_the_proxy_label():
         "kind": "command", "submission_marker": "determined-compute:x", "source": "proxy",
         "status_code": 503,
     }
+
+
+def test_a_proxy_answer_to_patch_job_sharing_is_unconfirmed(monkeypatch):
+    for status in (501, 503):
+        calls = answer(monkeypatch, RawResponse(status, "", PROXY_503))
+
+        with pytest.raises(SubmissionUncertainError) as caught:
+            client().patch_job_sharing("job-1", title=False)
+
+        assert len(calls) == 1
+        assert caught.value.details == {"source": "proxy", "status_code": status}
