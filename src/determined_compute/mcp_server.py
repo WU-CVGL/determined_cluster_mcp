@@ -37,6 +37,13 @@ def _exact_preference(value: Any) -> Any:
     raise ValueError('prefer_gpu_topology must be "soft", "strong", false, or null')
 
 
+def _exact_optional_bool(value: Any) -> Any:
+    # Lax validation would turn 0, 1, or strings into booleans; accept only bool or null.
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError("sharing fields must be a boolean or null")
+
+
 class _LazyClient:
     """Construct the API client only when a service operation needs it."""
 
@@ -148,6 +155,10 @@ def create_server(
             "Experiments and generic tasks can be paused and resumed; a resumed experiment "
             "continues from its trials' latest checkpoints, a resumed generic task reruns its "
             "command from the start. "
+            "Job sharing is not changed by default; set request.sharing ({title, logs, config} "
+            "booleans; false hides from other non-admin users, true shares with all users) only "
+            "when asked, or use compute_sharing_get and compute_sharing_set on an existing task "
+            "(hiding title also hides logs and config from other non-admin users). "
             "compute_shell_connect opens local SSH access to a running shell (127.0.0.1, a "
             "port, a key file, and a pinned host key); pass wait_seconds instead of polling a "
             "starting shell. Run commands as its ssh_command followed by the command where a "
@@ -161,9 +172,9 @@ def create_server(
     def fail(exc: BaseException) -> None:
         raise ToolError(json.dumps(_tool_error(exc), sort_keys=True, separators=(",", ":")))
 
-    async def call(operation: Any, *args: Any) -> Any:
+    async def call(operation: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            return await asyncio.to_thread(operation, *args)
+            return await asyncio.to_thread(operation, *args, **kwargs)
         except (ComputeError, ClientAPIError) as exc:
             fail(exc)
         except (OSError, ValueError) as exc:
@@ -175,7 +186,8 @@ def create_server(
     async def compute_plan(request: dict[str, Any]) -> dict[str, Any]:
         """Render a request offline. Include name, description, command, workdir and output_dir.
 
-        Optional kind, slots, pool, prefer_gpu_topology, gpu_groups, image and allow_queue
+        Optional kind, slots, pool, prefer_gpu_topology, gpu_groups, image, allow_queue and
+        sharing ({title, logs, config} booleans; omitted leaves Determined's defaults)
         control execution; paths use container mounts.
         """
 
@@ -273,6 +285,39 @@ def create_server(
         """Resume a paused experiment or generic task."""
 
         return await call(service.resume, kind, id)
+
+    @server.tool(annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True,
+    ))
+    async def compute_sharing_get(kind: str, id: Union[int, str]) -> dict[str, Any]:
+        """Return one owned task's job-sharing settings (title, logs, config) and cluster policy.
+
+        Requires a master with job privacy (research-cluster fork 0.44.0 or later). Each
+        sharing field is true (shared with all authenticated users), false (owner and admins
+        only), or null (unset on a task created before job privacy).
+        """
+
+        return await call(service.get_sharing, kind, id)
+
+    @server.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True,
+    ))
+    async def compute_sharing_set(
+        kind: str,
+        id: Union[int, str],
+        title: Annotated[Optional[bool], BeforeValidator(_exact_optional_bool)] = None,
+        logs: Annotated[Optional[bool], BeforeValidator(_exact_optional_bool)] = None,
+        config: Annotated[Optional[bool], BeforeValidator(_exact_optional_bool)] = None,
+    ) -> dict[str, Any]:
+        """Update one owned task's job-sharing settings; pass at least one of title, logs, config.
+
+        false hides that content from other non-admin users (owner and admins only); true
+        shares it with all authenticated users when cluster policy allows; null keeps the
+        current setting. Hiding title also blocks other non-admin users from reading logs and
+        config.
+        """
+
+        return await call(service.set_sharing, kind, id, title=title, logs=logs, config=config)
 
     @server.tool(annotations=ToolAnnotations(
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True,

@@ -27,6 +27,8 @@ ALL_TOOLS = {
     "compute_cancel",
     "compute_pause",
     "compute_resume",
+    "compute_sharing_get",
+    "compute_sharing_set",
     "compute_list",
     "compute_resources",
     "compute_shell_connect",
@@ -77,6 +79,37 @@ class FakeService:
     def resume(self, kind, task_id):
         self.calls.append(("resume", kind, task_id))
         return {"kind": kind, "id": task_id, "resume_acknowledged": True}
+
+    def get_sharing(self, kind, task_id):
+        self.calls.append(("get_sharing", kind, task_id))
+        return {
+            "kind": kind,
+            "id": task_id,
+            "job_id": "job-1",
+            "sharing": {"title": True, "logs": True, "config": True, "updated_by": None, "updated_at": None},
+            "policy": {
+                "title": {"sharing_allowed": True, "new_job_shared": True},
+                "logs": {"sharing_allowed": True, "new_job_shared": True},
+                "config": {"sharing_allowed": True, "new_job_shared": True},
+            },
+            "advisories": [],
+        }
+
+    def set_sharing(self, kind, task_id, *, title=None, logs=None, config=None):
+        self.calls.append(("set_sharing", kind, task_id, title, logs, config))
+        return {
+            "kind": kind,
+            "id": task_id,
+            "job_id": "job-1",
+            "sharing": {
+                "title": True if title is None else title,
+                "logs": True if logs is None else logs,
+                "config": True if config is None else config,
+                "updated_by": 7,
+                "updated_at": "2026-11-29T00:00:00Z",
+            },
+            "advisories": [],
+        }
 
     def list_tasks(self, kind, limit=50, offset=0, marker=None, states=None):
         self.calls.append(("list", kind, limit, offset, marker, states))
@@ -666,3 +699,49 @@ def test_compute_resources_passes_include_gpu_memory_and_power():
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
     assert inspector.memory == [False, True, False]
     assert inspector.power == [False, False, True]
+
+
+def test_sharing_tools_schemas_annotations_and_strict_booleans():
+    async def exercise():
+        service = FakeService()
+        async with Client(create_server(service)) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            get_tool = tools["compute_sharing_get"]
+            set_tool = tools["compute_sharing_set"]
+            assert set(get_tool.input_schema["required"]) == {"kind", "id"}
+            assert get_tool.annotations.read_only_hint is True
+            assert get_tool.annotations.destructive_hint is False
+            assert get_tool.annotations.idempotent_hint is True
+            assert get_tool.annotations.open_world_hint is True
+
+            assert set(set_tool.input_schema["required"]) == {"kind", "id"}
+            for field in ("title", "logs", "config"):
+                assert set_tool.input_schema["properties"][field]["default"] is None
+            assert set_tool.annotations.read_only_hint is False
+            assert set_tool.annotations.destructive_hint is False
+            assert set_tool.annotations.idempotent_hint is True
+            assert set_tool.annotations.open_world_hint is True
+            assert "sharing" in tools["compute_plan"].description
+
+            got = await client.call_tool("compute_sharing_get", {"kind": "command", "id": COMMAND_ID})
+            assert _structured(got)["job_id"] == "job-1"
+            updated = await client.call_tool(
+                "compute_sharing_set",
+                {"kind": "experiment", "id": 12, "title": False, "logs": False, "config": False},
+            )
+            assert _structured(updated)["sharing"]["title"] is False
+            assert _structured(updated)["sharing"]["logs"] is False
+            assert _structured(updated)["sharing"]["config"] is False
+
+            # Strict boolean validator refuses ints and strings instead of coercing them.
+            for bad in (0, 1, "false", "true"):
+                rejected = await client.call_tool(
+                    "compute_sharing_set", {"kind": "command", "id": COMMAND_ID, "title": bad}
+                )
+                assert rejected.is_error is True
+
+        assert ("get_sharing", "command", COMMAND_ID) in service.calls
+        assert ("set_sharing", "experiment", 12, False, False, False) in service.calls
+        assert len(service.calls) == 2
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))

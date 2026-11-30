@@ -10,7 +10,7 @@ and checking work, see [Agent workflow](agent-workflow.md).
 
 ```mermaid
 flowchart LR
-    U[Any local stdio MCP client] --> M[15 MCP tools]
+    U[Any local stdio MCP client] --> M[17 MCP tools]
     M --> C[ComputeService]
     C --> A[Determined API]
     A --> K[Determined cluster]
@@ -50,6 +50,11 @@ defaults:
   image: your-image
   pool: your-pool
   slots: 1
+  # Optional; omit (or set to null) to leave Determined's cluster/user defaults untouched.
+  # sharing:
+  #   title: false
+  #   logs: false
+  #   config: false
 shell_inactivity_seconds: 7200
 ```
 
@@ -63,7 +68,11 @@ These checks are service policy and do not replace filesystem permissions.
 
 The image, resource pool, and slot count are defaults that a request can override.
 `slots` must be a non-negative integer; zero asks for CPU-only auxiliary capacity when
-the pool supports it. `shell_inactivity_seconds` is optional and advisory. The service
+the pool supports it. `defaults.sharing` is optional and disabled by default: when
+omitted or `null`, launches do not modify job sharing; when set to a non-empty object
+of `title`, `logs`, and/or `config` booleans (`false` hides from other non-admin users,
+`true` shares with all users), launches apply those settings unless overridden (or
+cleared with `sharing: null`) by the request. `shell_inactivity_seconds` is optional and advisory. The service
 does not enforce an idle timeout.
 
 ## Request object and planning
@@ -91,6 +100,7 @@ does not enforce an idle timeout.
 | `inherit_context` | boolean | Generic only: inherit the parent's context directory; requires `parent`; default `false` |
 | `pausable` | boolean | Generic only: the task can be paused, and resuming reruns it from the start; default `false` |
 | `preemption_timeout` | non-negative integer | Generic only: seconds a task gets to stop after a pause request; Determined's default is 0. An experiment sets it in `experiment_config` |
+| `sharing` | object or null | Optional per-job privacy settings (`{title, logs, config}` booleans; `false` hides from other non-admin users, `true` shares with all users). Disabled by default: when omitted (and unset in the profile) or `null`, launches make no sharing calls and leave Determined's cluster/user defaults untouched. A per-field `null` clears that field from `defaults.sharing`. Requires the research-cluster fork 0.44.0 or later |
 
 Unknown request fields are rejected; `experiment_config` values, hyperparameters
 included, pass through unchanged and the master validates them. In auto mode,
@@ -255,20 +265,22 @@ there.
 
 ## MCP API
 
-The server exposes 15 tools. `kind` is `command`, `shell`, `generic`, or `experiment`.
+The server exposes 17 tools. `kind` is `command`, `shell`, `generic`, or `experiment`.
 `id` is Determined's own task ID: a UUID for a command, shell, or generic task, and a
 positive integer for an experiment, which can also be passed as a numeric string.
 
 | Tool | Arguments | Return value and effect |
 | --- | --- | --- |
 | `compute_plan` | `request` | Offline normalized plan; no cluster access |
-| `compute_launch` | `request` | Submits once; returns `kind`, `id`, `name`, `description`, `state`, `submission_marker`, `advisories`, and any `warnings`; `confirmation` and `note` when found by its marker |
+| `compute_launch` | `request` | Submits once; returns `kind`, `id`, `name`, `description`, `state`, `submission_marker`, `advisories`, and any `warnings`; `confirmation` and `note` when found by its marker; `sharing_applied` and `sharing` (or `sharing_error`) when `sharing` was configured |
 | `compute_status` | `kind`, `id` | Task summary, submission marker, sanitized remote entity, and the task's place in its pool's job queue |
 | `compute_logs` | `kind`, `id`, optional `tail=200` | Chronological list of the newest remote log records |
 | `compute_usage` | `kind`, `id`, optional `window_seconds=3600`, `allocation_id`, `trial_id`, `metrics`, `include_samples=false` | Read-only summary of one task's measured CPU, memory, and GPU use |
 | `compute_cancel` | `kind`, `id` | Task summary, remote cancellation response, and `cancellation_acknowledged` |
 | `compute_pause` | `kind`, `id` | Experiments and generic tasks: task summary, remote response, and `pause_acknowledged` |
 | `compute_resume` | `kind`, `id` | Experiments and generic tasks: task summary, remote response, and `resume_acknowledged` |
+| `compute_sharing_get` | `kind`, `id` | Owned task's current job-sharing settings (`title`, `logs`, `config`) and the cluster job privacy policy |
+| `compute_sharing_set` | `kind`, `id`, optional `title`, `logs`, `config` | Updates one owned task's job-sharing settings (`false` hides from other non-admin users, `true` shares with all users, `null` keeps current) |
 | `compute_list` | `kind`, optional `limit=50`, `offset=0`, `marker`, `states` | One page of the account's tasks, newest first; with `states`, only experiments or generic tasks in those states; with `marker`, the tasks on that page whose config carries it |
 | `compute_shell_connect` | `id`, optional `local_port`, `wait_seconds=0` (up to 600) | Opens or returns a local SSH tunnel to one of the account's running shells; see [shell access](#shell-access) |
 | `compute_shell_disconnect` | `id` | Closes that tunnel and deletes the shell's key file; the shell keeps running. Returns `disconnected` and, when it was, `files`: `removed`, or `kept` when the directory may now belong to another server |
@@ -463,7 +475,8 @@ an unconfirmed one.
 
 ### Task identity and ownership
 
-Status, logs, usage, cancel, pause, and resume, and a generic task's `parent`, first
+Status, logs, usage, cancel, pause, resume, sharing (`compute_sharing_get` and
+`compute_sharing_set`), and a generic task's `parent`, first
 read the authenticated account (`GET /api/v1/me`) and the task from Determined. They
 proceed only when the task's `userId` equals the account's ID and the returned ID
 matches the requested one, and fail before any further request otherwise. Another
@@ -578,6 +591,53 @@ master's reason; check `compute_status` before repeating the call.
 Resuming does not check capacity: the task queues until it fits, and with
 `prefer_gpu_topology: "strong"` it waits, without a time limit, until one NUMA node has its
 slots free.
+
+### Job sharing (privacy)
+
+Job privacy requires a master from the research-cluster fork 0.44.0 or later. It controls
+whether users other than the job's owner and cluster administrators may read three kinds
+of a job's content: `title` (name, description, labels, and notes), `logs` (task logs and
+free-text failure reasons), and `config`. A job's existence, ID, type, owner, pool, slots,
+queue position, and state stay visible. Under Determined's rule, hiding `title` also
+blocks other non-admin users from reading `logs` and `config`, even when their own flags
+are `true`, because logs and configs carry the job's name; the service adds a
+`title_hides_logs_and_config` advisory when that combination is configured or observed.
+
+Job sharing is **not enabled by default**: when neither the request nor `defaults.sharing`
+in the compute profile sets `sharing` (or the request sets `sharing: null`), `compute_plan`
+omits `sharing` and `compute_launch` makes no job-privacy API requests at all, keeping
+Determined's cluster and user defaults untouched.
+
+- `compute_sharing_get(kind, id)` verifies ownership of the task, resolves its `jobId`,
+  and reads `GET /api/v1/jobs/{job_id}/sharing`. It returns the task summary, `job_id`,
+  `sharing` (`title`, `logs`, `config` as `true`, `false`, or `null` for a task created
+  before job privacy, plus `updated_by` and `updated_at`), `policy` (each kind's
+  `sharing_allowed` and `new_job_shared`), and `advisories`.
+- `compute_sharing_set(kind, id, title=None, logs=None, config=None)` requires at least
+  one boolean field (strictly `true`, `false`, or `null`), verifies ownership, and calls
+  `PATCH /api/v1/jobs/{job_id}/sharing` with only the specified fields. Omitted or `null`
+  fields stay unchanged. Setting a field to `true` when cluster policy forbids sharing it
+  is refused by the master; `false` is always allowed for the owner.
+- When `sharing` is set on `compute_launch` (or inherited from `defaults.sharing`), the
+  service checks `GET /api/v1/job-privacy/policy` **before** creating the task: an older
+  master fails with `unsupported`, and a `true` setting forbidden by policy fails with
+  `sharing_forbidden`, without submitting anything. After the task is created (including a
+  launch confirmed via marker lookup), the service immediately applies `PATCH
+  /api/v1/jobs/{job_id}/sharing` and returns `sharing_applied: true` and `sharing`.
+  Because Determined stamps new jobs with cluster/user defaults at creation time, there is
+  a brief window before the patch takes effect if those defaults are public (noted by the
+  `job_sharing_after_launch` advisory); configure new-job defaults in Determined to avoid
+  any window. If the post-launch patch fails after the task was already created,
+  `compute_launch` still returns the created task's `kind`, `id`, and `submission_marker`,
+  with `sharing_applied: false`, `sharing: null`, `sharing_error`, and a
+  `sharing_not_applied` advisory telling the caller to call `compute_sharing_set` or
+  `compute_cancel`.
+
+On a master without job privacy, `compute_sharing_get`, `compute_sharing_set`, and a
+launch with `sharing` fail with `unsupported`. A `PATCH` whose outcome is unknown (a
+transport drop after connect, a redirect, or an HTTP 5xx other than a non-proxy 501)
+fails with `submission_uncertain`; check the resulting state with `compute_sharing_get`
+or repeat `compute_sharing_set`.
 
 ### Shell access
 

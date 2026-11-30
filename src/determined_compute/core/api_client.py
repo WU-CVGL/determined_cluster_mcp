@@ -474,15 +474,16 @@ class DeterminedAPIClient:
             ) from exc
         return self._json_response(response)
 
-    def _post(
+    def _mutate(
         self,
+        sender: Any,
         endpoint: str,
         data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         try:
             # A redirect is never followed: a failure on the way to its target would look like
             # a request that was never sent, although this one was.
-            response = requests.post(
+            response = sender(
                 self._url(endpoint), headers={**self.headers, "Content-Type": "application/json"},
                 json=data, timeout=60, verify=self.verify_ssl, allow_redirects=False,
             )
@@ -510,6 +511,20 @@ class DeterminedAPIClient:
                 details={"endpoint": endpoint, "status_code": response.status_code},
             )
         return self._json_response(response, mutation=True)
+
+    def _post(
+        self,
+        endpoint: str,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._mutate(requests.post, endpoint, data)
+
+    def _patch(
+        self,
+        endpoint: str,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._mutate(requests.patch, endpoint, data)
 
 
     def _stream_logs(self, endpoint: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1427,6 +1442,169 @@ class DeterminedAPIClient:
                 raise malformed
             parsed_warnings.append({"code": warning["code"], "message": warning["message"]})
         return {"enabled": enabled, "series": parsed, "warnings": parsed_warnings}
+
+    # Job privacy / per-job sharing (research-cluster fork 0.44.0 and later).
+
+    _JOB_CONTENT_KINDS = {
+        "JOB_CONTENT_KIND_TITLE": "title",
+        "JOB_CONTENT_KIND_LOGS": "logs",
+        "JOB_CONTENT_KIND_CONFIG": "config",
+    }
+    _SHARING_FIELDS = ("title", "logs", "config")
+
+    @staticmethod
+    def _job_privacy_unsupported() -> APIError:
+        return APIError(
+            "This Determined master does not support job privacy; "
+            "it needs the research-cluster fork 0.44.0 or later",
+            code="unsupported",
+        )
+
+    @staticmethod
+    def _is_job_privacy_unsupported(exc: APIError, *, job_scoped: bool) -> bool:
+        details = exc.details if isinstance(exc.details, Mapping) else {}
+        if details.get("source") == "proxy":
+            return False
+        if isinstance(exc, SubmissionUncertainError):
+            return details.get("status_code") == 501
+        if exc.code in {405, 501} or str(exc).startswith(("405 ", "501 ")):
+            return True
+        if exc.code == 404:
+            # A real missing job from Determined returns gRPC NotFound (code 5) or names the job;
+            # an unregistered route returns a plain 404.
+            return not job_scoped or "job" not in str(exc).lower()
+        return False
+
+    @staticmethod
+    def _malformed_job_privacy(message: str, *, mutation: bool = False) -> APIError:
+        if mutation:
+            return SubmissionUncertainError(message)
+        return APIError(message, code="invalid_response")
+
+    @classmethod
+    def _parse_job_audience(
+        cls, value: Any, *, allow_none: bool, mutation: bool = False
+    ) -> Optional[bool]:
+        if value is None:
+            if allow_none:
+                return None
+            raise cls._malformed_job_privacy(
+                "Job privacy audience is missing", mutation=mutation
+            )
+        if not isinstance(value, Mapping):
+            raise cls._malformed_job_privacy(
+                "Job privacy audience is malformed", mutation=mutation
+            )
+        if "allUsers" not in value:
+            # Proto3 may omit a false boolean field, leaving an empty object.
+            return False
+        all_users = value["allUsers"]
+        if not isinstance(all_users, bool):
+            raise cls._malformed_job_privacy(
+                "Job privacy audience is malformed", mutation=mutation
+            )
+        return all_users
+
+    @classmethod
+    def _parse_job_sharing(cls, raw: Any, *, mutation: bool = False) -> Dict[str, Any]:
+        if not isinstance(raw, Mapping):
+            raise cls._malformed_job_privacy(
+                "Job sharing response is malformed", mutation=mutation
+            )
+        updated_by = raw.get("updatedBy")
+        if updated_by is not None and (
+            isinstance(updated_by, bool) or not isinstance(updated_by, int)
+        ):
+            raise cls._malformed_job_privacy(
+                "Job sharing response is malformed", mutation=mutation
+            )
+        updated_at = raw.get("updatedAt")
+        if updated_at == "":
+            updated_at = None
+        elif updated_at is not None and not isinstance(updated_at, str):
+            raise cls._malformed_job_privacy(
+                "Job sharing response is malformed", mutation=mutation
+            )
+        return {
+            "title": cls._parse_job_audience(raw.get("title"), allow_none=True, mutation=mutation),
+            "logs": cls._parse_job_audience(raw.get("logs"), allow_none=True, mutation=mutation),
+            "config": cls._parse_job_audience(raw.get("config"), allow_none=True, mutation=mutation),
+            "updated_by": updated_by,
+            "updated_at": updated_at,
+        }
+
+    @classmethod
+    def _parse_job_privacy_rules(cls, raw: Any) -> Dict[str, Dict[str, bool]]:
+        if not isinstance(raw, list):
+            raise APIError("Job privacy policy response is malformed", code="invalid_response")
+        parsed: Dict[str, Dict[str, bool]] = {}
+        for item in raw:
+            if not isinstance(item, Mapping):
+                raise APIError("Job privacy policy response is malformed", code="invalid_response")
+            kind = cls._JOB_CONTENT_KINDS.get(item.get("kind"))
+            if kind is None or kind in parsed:
+                raise APIError("Job privacy policy response is malformed", code="invalid_response")
+            allowed = item.get("sharingAllowed")
+            if not isinstance(allowed, bool):
+                raise APIError("Job privacy policy response is malformed", code="invalid_response")
+            new_job = cls._parse_job_audience(item.get("newJobAudience"), allow_none=False)
+            parsed[kind] = {"sharing_allowed": allowed, "new_job_shared": bool(new_job)}
+        if set(parsed) != set(cls._SHARING_FIELDS):
+            raise APIError("Job privacy policy response is malformed", code="invalid_response")
+        return {field: parsed[field] for field in cls._SHARING_FIELDS}
+
+    def get_job_privacy_policy(self) -> Dict[str, Dict[str, bool]]:
+        """Return the cluster job privacy policy keyed by title, logs, and config."""
+        try:
+            response = self._get("api/v1/job-privacy/policy")
+        except APIError as exc:
+            if self._is_job_privacy_unsupported(exc, job_scoped=False):
+                raise self._job_privacy_unsupported() from exc
+            raise
+        return self._parse_job_privacy_rules(response.get("rules"))
+
+    def get_job_sharing(self, job_id: str) -> Dict[str, Any]:
+        """Return one job's sharing settings and the cluster policy."""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id must be a non-empty string")
+        try:
+            response = self._get(f"api/v1/jobs/{quote(job_id, safe='')}/sharing")
+        except APIError as exc:
+            if self._is_job_privacy_unsupported(exc, job_scoped=True):
+                raise self._job_privacy_unsupported() from exc
+            raise
+        return {
+            "sharing": self._parse_job_sharing(response.get("sharing")),
+            "policy": self._parse_job_privacy_rules(response.get("rules")),
+        }
+
+    def patch_job_sharing(
+        self,
+        job_id: str,
+        *,
+        title: Optional[bool] = None,
+        logs: Optional[bool] = None,
+        config: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Update one job's sharing settings; omitted fields stay unchanged."""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id must be a non-empty string")
+        body: Dict[str, Dict[str, bool]] = {}
+        for field, value in (("title", title), ("logs", logs), ("config", config)):
+            if value is None:
+                continue
+            if not isinstance(value, bool):
+                raise ValueError(f"{field} must be a boolean or null")
+            body[field] = {"allUsers": value}
+        if not body:
+            raise ValueError("set at least one of title, logs, or config")
+        try:
+            response = self._patch(f"api/v1/jobs/{quote(job_id, safe='')}/sharing", data=body)
+        except APIError as exc:
+            if self._is_job_privacy_unsupported(exc, job_scoped=True):
+                raise self._job_privacy_unsupported() from exc
+            raise
+        return self._parse_job_sharing(response.get("sharing"), mutation=True)
 
 
 __all__ = ["APIError", "SubmissionUncertainError", "DeterminedAPIClient"]
