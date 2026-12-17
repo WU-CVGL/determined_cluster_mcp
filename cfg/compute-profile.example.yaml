@@ -34,3 +34,10 @@ defaults:
 
 # Advisory deployment convention. Determined itself does not guarantee this.
 shell_inactivity_seconds: 7200
+
+# Optional exact read-only devices. Check the paths on the intended agents first.
+# A device is passed only to requests that include it in resources.devices.
+# read_only_devices:
+#   - /dev/nvidia-caps/nvidia-cap4324
+#   - /dev/nvidia-caps/nvidia-cap4325
+#   - /dev/nvidia-caps/nvidia-cap4326

@@ -85,9 +85,10 @@ shell_inactivity_seconds: 7200
 | `command` | 字符串或字符串数组 | command、generic 任务或 experiment 的入口；shell 模式拒绝此字段 |
 | `workdir` | 容器绝对路径 | 可写已配置挂载下的工作目录 |
 | `output_dir` | 容器绝对路径 | 可写已配置挂载下的输出目录 |
+| `resources` | 对象 | 四种任务均可使用的 Determined [任务资源](#task-resources) |
 | `slots` | 非负整数 | 请求的 slot 数；默认使用配置值 |
-| `prefer_gpu_topology` | `"soft"`、`"strong"`、`false` 或 null | 2 个及以上 slot 的 GPU 放置偏好。`"strong"` 要求全部 GPU 来自同一 agent 的同一 NUMA 节点，并等待到有这样的节点空闲；`"soft"` 不会为等待更好的 GPU 拓扑而额外排队，也不保证同一 NUMA 节点，只在所选 agent 上优先选择连接最好的空闲 GPU。仅在 2 个及以上 slot 且值为 `"soft"` 或 `"strong"` 时发送。experiment 也在这里设置，不能写在 `experiment_config.resources` 中 |
-| `gpu_groups` | 列表或 null | 一个 agent 上按精确型号命名的若干组 GPU，每组为 `{name, count, models}`。`name` 符合 `^[a-z][a-z0-9_-]{0,31}$` 且不重复，`count` 至少为 1，`models` 列出互不相同的型号名，写法与 `nvidia-smi` 打印的完全一致，即各资源池 `gpu_models` 中的名称。各组数量之和必须等于 `slots`。容器中的 `DET_GPU_GROUPS` 以 JSON 把每个组名映射到其 GPU UUID。experiment 也在这里设置，不能写在 `experiment_config.resources` 中 |
+| `prefer_gpu_topology` | `"soft"`、`"strong"`、`false` 或 null | 2 个及以上 slot 的 GPU 放置偏好。`"strong"` 要求全部 GPU 来自同一 agent 的同一 NUMA 节点，并等待到有这样的节点空闲；`"soft"` 不会为等待更好的 GPU 拓扑而额外排队，也不保证同一 NUMA 节点，只在所选 agent 上优先选择连接最好的空闲 GPU。仅在 2 个及以上 slot 且值为 `"soft"` 或 `"strong"` 时发送。也可以写在 `request.resources` 中 |
+| `gpu_groups` | 列表或 null | 一个 agent 上按精确型号命名的若干组 GPU，每组为 `{name, count, models}`。`name` 符合 `^[a-z][a-z0-9_-]{0,31}$` 且不重复，`count` 至少为 1，`models` 列出互不相同的型号名，写法与 `nvidia-smi` 打印的完全一致，即各资源池 `gpu_models` 中的名称。各组数量之和必须等于 `slots`。容器中的 `DET_GPU_GROUPS` 以 JSON 把每个组名映射到其 GPU UUID。也可以写在 `request.resources` 中 |
 | `pool`、`image` | 字符串 | 可选的配置默认值覆盖 |
 | `code_revision` | 字符串或 null | 调用方提供的版本或内容标识 |
 | `experiment_config` | 对象 | 额外的实验配置；要求 experiment 模式 |
@@ -119,7 +120,53 @@ experiment 必须提供 `command` 或 `experiment_config.entrypoint`，但不能
 `checkpoint_storage` 必须使用 `type: shared_fs`、可写的映射 `host_path`，且可选的
 `storage_path` 必须留在该 host path 内。服务拒绝旧的 `checkpoint_path` 和
 `tensorboard_path` 别名。若省略 checkpoint storage，Determined 使用集群默认配置，离线规划
-无法检查该默认值。每个 `resources.devices` 条目都需要映射的 `host_path` 和 `container_path`。
+无法检查该默认值。
+
+<a id="task-resources"></a>
+### 任务资源
+
+四种任务都接受 `request.resources`。每项设置只填一次。`resource_pool`、`slots`、
+`prefer_gpu_topology` 和 `gpu_groups` 分别与顶层的 `pool`、`slots`、`prefer_gpu_topology`
+和 `gpu_groups` 使用相同的容量检查。experiment 还可以用 `slots_per_trial` 代替 `slots`。
+其他可用字段包括 `priority`、`weight`、`max_slots`、`native_parallel`、`is_single_node`、
+`shm_size` 和 `devices`。各类任务的具体限制由 master 校验。experiment 仍可使用
+`experiment_config.resources`，其中的字段不能与 `request.resources` 重复。
+拓扑偏好和 GPU 分组不能写在 `experiment_config.resources` 中。
+
+要使用共享存储之外的设备，请在 compute profile 中列出设备的完整路径，再重启 MCP 服务。
+以下示例使用 NVIDIA 性能分析设备，请先核对目标节点的实际设备编号。
+
+```yaml
+read_only_devices:
+  - /dev/nvidia-caps/nvidia-cap4324
+  - /dev/nvidia-caps/nvidia-cap4325
+  - /dev/nvidia-caps/nvidia-cap4326
+```
+
+把需要的路径传给 `compute_plan`，检查返回的 `config.resources`，再用同一请求调用
+`compute_launch`。请把示例中的工作目录换成配置里可写的容器目录。
+
+```json
+{
+  "kind": "shell",
+  "workdir": "/workspace",
+  "output_dir": "/workspace",
+  "resources": {
+    "slots": 1,
+    "shm_size": "8GiB",
+    "devices": [
+      "/dev/nvidia-caps/nvidia-cap4324",
+      "/dev/nvidia-caps/nvidia-cap4325",
+      "/dev/nvidia-caps/nvidia-cap4326"
+    ]
+  }
+}
+```
+
+每个已列出的路径都会展开为 `host_path` 和 `container_path` 相同、`mode: r` 的设备。
+显式对象如果使用相同路径且没有指定模式，也会使用 `r`。这类设备不接受写权限或路径重映射。
+该配置不会增加文件系统挂载或授予宿主机权限。目标节点必须有相应设备，任务用户也必须已有访问权限。
+共享存储中的设备仍使用包含两个映射路径和可选 `mode` 的对象。
 
 <a id="generic-tasks"></a>
 ### Generic 任务

@@ -90,9 +90,10 @@ does not enforce an idle timeout.
 | `command` | string or string array | Command, generic task, or experiment entrypoint; shell mode rejects it |
 | `workdir` | absolute container path | Working directory under a writable configured mount |
 | `output_dir` | absolute container path | Output directory under a writable configured mount |
+| `resources` | object | Optional Determined [task resources](#task-resources) for every task kind |
 | `slots` | non-negative integer | Requested slots; defaults to the profile value |
-| `prefer_gpu_topology` | `"soft"`, `"strong"`, `false`, or null | GPU placement for 2 or more slots. `"strong"` takes all GPUs from one NUMA node of one agent and waits until one has them free; `"soft"` does not queue extra to wait for a better GPU topology, never guarantees one NUMA node, and prefers the best-connected free GPUs of the chosen agent. Sent only with 2 or more slots and `"soft"` or `"strong"`. An experiment sets it here, not in `experiment_config.resources` |
-| `gpu_groups` | list or null | Named groups of GPUs of exact models on one agent, each `{name, count, models}`. `name` matches `^[a-z][a-z0-9_-]{0,31}$` and is unique, `count` is at least 1, and `models` lists distinct model names exactly as `nvidia-smi` prints them, as in each pool's `gpu_models`. The counts must add up to `slots`. The container gets `DET_GPU_GROUPS`, JSON mapping each group name to its GPU UUIDs. An experiment sets it here, not in `experiment_config.resources` |
+| `prefer_gpu_topology` | `"soft"`, `"strong"`, `false`, or null | GPU placement for 2 or more slots. `"strong"` takes all GPUs from one NUMA node of one agent and waits until one has them free; `"soft"` does not queue extra to wait for a better GPU topology, never guarantees one NUMA node, and prefers the best-connected free GPUs of the chosen agent. Sent only with 2 or more slots and `"soft"` or `"strong"`. Also accepted in `request.resources` |
+| `gpu_groups` | list or null | Named groups of GPUs of exact models on one agent, each `{name, count, models}`. `name` matches `^[a-z][a-z0-9_-]{0,31}$` and is unique, `count` is at least 1, and `models` lists distinct model names exactly as `nvidia-smi` prints them, as in each pool's `gpu_models`. The counts must add up to `slots`. The container gets `DET_GPU_GROUPS`, JSON mapping each group name to its GPU UUIDs. Also accepted in `request.resources` |
 | `pool`, `image` | string | Optional overrides of profile defaults |
 | `code_revision` | string or null | Caller-provided revision or content identifier |
 | `experiment_config` | object | Extra experiment configuration; requires experiment mode |
@@ -131,7 +132,55 @@ explicit `checkpoint_storage` must have `type: shared_fs`, a writable mapped
 `host_path`, and an optional `storage_path` that remains inside that host path. Legacy
 `checkpoint_path` and `tensorboard_path` aliases are rejected. If checkpoint storage is
 omitted, Determined applies its cluster default, which offline planning cannot inspect.
-Each `resources.devices` entry needs a mapped `host_path` and `container_path`.
+
+### Task resources
+
+All four kinds accept `request.resources`. Set each option once. The service uses
+`resource_pool`, `slots`, `prefer_gpu_topology` and `gpu_groups` for the same capacity
+checks as the top-level `pool`, `slots`, `prefer_gpu_topology` and `gpu_groups`.
+Experiments also accept `slots_per_trial` in place of `slots`. Other options are
+`priority`, `weight`, `max_slots`, `native_parallel`, `is_single_node`, `shm_size` and
+`devices`. The master checks task-specific limits. An experiment can still supply
+`experiment_config.resources`. Its fields must be distinct from those in
+`request.resources`. Keep topology and GPU groups out of `experiment_config.resources`.
+
+For a device outside shared storage, list the exact device path in the compute profile,
+then restart the MCP server. For example, check the NVIDIA profiling device numbers on
+the relevant agents before using these sample paths.
+
+```yaml
+read_only_devices:
+  - /dev/nvidia-caps/nvidia-cap4324
+  - /dev/nvidia-caps/nvidia-cap4325
+  - /dev/nvidia-caps/nvidia-cap4326
+```
+
+Pass the desired paths to `compute_plan` and inspect `config.resources` before calling
+`compute_launch` with the same request. Use a writable work directory from your profile.
+
+```json
+{
+  "kind": "shell",
+  "workdir": "/workspace",
+  "output_dir": "/workspace",
+  "resources": {
+    "slots": 1,
+    "shm_size": "8GiB",
+    "devices": [
+      "/dev/nvidia-caps/nvidia-cap4324",
+      "/dev/nvidia-caps/nvidia-cap4325",
+      "/dev/nvidia-caps/nvidia-cap4326"
+    ]
+  }
+}
+```
+
+Each listed path expands to a device with identical `host_path` and `container_path`
+and `mode: r`. An explicit object with those paths and an omitted mode also gets
+`r`. Writable modes and remapping are rejected for listed devices. The profile
+grants no filesystem mounts or host permissions. The agent must provide the
+device and the task user must already have access. For devices on shared storage,
+use an object with both mapped paths and an optional `mode`.
 
 ### Generic tasks
 

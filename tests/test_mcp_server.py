@@ -412,6 +412,9 @@ def _profile(tmp_path):
 
 def test_stdio_subprocess_initializes_and_calls_offline_plan(tmp_path):
     profile = _profile(tmp_path)
+    cap = "/dev/nvidia-caps/nvidia-cap4324"
+    with profile.open("a", encoding="utf-8") as file:
+        file.write(f"read_only_devices: [{cap}]\n")
     repo_root = Path(__file__).resolve().parents[1]
     source_root = str(repo_root / "src")
     params = StdioServerParameters(
@@ -430,6 +433,7 @@ def test_stdio_subprocess_initializes_and_calls_offline_plan(tmp_path):
                 {
                     "request": {
                         "command": ["echo", "hello"],
+                        "resources": {"devices": [cap], "shm_size": "8GiB"},
                         "workdir": "/shared/work",
                         "output_dir": "/shared/output",
                     }
@@ -437,6 +441,11 @@ def test_stdio_subprocess_initializes_and_calls_offline_plan(tmp_path):
             )
             assert result.is_error is False
             assert result.structured_content["kind"] == "command"
+            resources = result.structured_content["config"]["resources"]
+            assert resources["devices"] == [
+                {"host_path": cap, "container_path": cap, "mode": "r"}
+            ]
+            assert resources["shm_size"] == "8GiB"
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
     # The server keeps no task records, so it writes no files.

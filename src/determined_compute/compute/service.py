@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from determined_compute.core.api_client import DeterminedAPIClient
 
-from .gpu_groups import describe_gpu_groups, normalize_gpu_groups
+from .gpu_groups import describe_gpu_groups
 from .models import (
     APIError,
     ConflictError,
@@ -27,6 +27,7 @@ from .models import (
     ValidationError,
 )
 from .profile import ComputeProfile
+from .resources import render_resources
 
 
 _REQUEST_FIELDS = {
@@ -40,6 +41,7 @@ _REQUEST_FIELDS = {
     "workdir",
     "output_dir",
     "slots",
+    "resources",
     "pool",
     "prefer_gpu_topology",
     "gpu_groups",
@@ -56,8 +58,6 @@ _REQUEST_FIELDS = {
 _GENERIC_FIELDS = ("parent", "inherit_context", "pausable", "preemption_timeout")
 _SHARING_FIELDS = ("title", "logs", "config")
 _TASK_KINDS = {"command", "shell", "experiment", "generic"}
-# The fork's prefer_gpu_topology values that take effect; false and null are off.
-_GPU_TOPOLOGY_PREFERENCES = ("soft", "strong")
 _NAME_MAX_LENGTH = 128
 _DESCRIPTION_MAX_LENGTH = 2048
 _SUBMISSION_MARKER_VARIABLE = "COMPUTE_SUBMISSION_MARKER"
@@ -316,28 +316,11 @@ class ComputeService:
         output_dir = self.profile.validate_writable_container_path(
             request.get("output_dir"), "output_dir"
         )
-        slots = request.get("slots", self.profile.default_slots)
-        if isinstance(slots, bool) or not isinstance(slots, int) or slots < 0:
-            raise ValidationError("slots must be a non-negative integer")
-        pool = request.get("pool", self.profile.default_pool)
+        resources, ignored_topology = render_resources(request, kind, self.profile)
+        slots = resources["slots_per_trial" if kind == "experiment" else "slots"]
+        topology = resources.get("prefer_gpu_topology")
+        gpu_groups = resources.get("gpu_groups")
         image = request.get("image", self.profile.default_image)
-        _required_text(pool, "pool")
-        preference = request.get("prefer_gpu_topology")
-        if not (
-            preference is None
-            or preference is False
-            or (isinstance(preference, str) and preference in _GPU_TOPOLOGY_PREFERENCES)
-        ):
-            raise ValidationError(
-                'prefer_gpu_topology must be "soft", "strong", false, or null'
-            )
-        # The fork treats a preference as off below 2 slots, so it is sent only from 2 slots up,
-        # and false is never sent.
-        topology = preference if isinstance(preference, str) and slots >= 2 else None
-        try:
-            gpu_groups = normalize_gpu_groups(request.get("gpu_groups"), slots)
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
         _required_text(image, "image")
         code_revision = request.get("code_revision")
         if code_revision is not None and not isinstance(code_revision, str):
@@ -379,10 +362,7 @@ class ComputeService:
                 request.get("command"),
                 workdir,
                 output_dir,
-                slots,
-                pool,
-                topology,
-                gpu_groups,
+                resources,
                 image,
                 code_revision,
             )
@@ -394,10 +374,7 @@ class ComputeService:
                 description,
                 workdir,
                 output_dir,
-                slots,
-                pool,
-                topology,
-                gpu_groups,
+                resources,
                 image,
                 code_revision,
             )
@@ -434,7 +411,7 @@ class ComputeService:
                     ),
                 }
             )
-        if isinstance(preference, str) and topology is None:
+        if ignored_topology:
             advisories.append(
                 {
                     "code": "gpu_topology_ignored",
@@ -631,13 +608,9 @@ class ComputeService:
 
     def _base_config(
         self,
-        kind: str,
         workdir: str,
         output_dir: str,
-        slots: int,
-        pool: str,
-        topology: Optional[str],
-        gpu_groups: Optional[List[Dict[str, Any]]],
+        resources: Dict[str, Any],
         image: str,
         code_revision: Optional[str],
     ) -> Dict[str, Any]:
@@ -647,14 +620,6 @@ class ComputeService:
         ]
         if code_revision is not None:
             variables.append(f"COMPUTE_CODE_REVISION={code_revision}")
-        resources: Dict[str, Any] = {
-            ("slots_per_trial" if kind == "experiment" else "slots"): slots,
-            "resource_pool": pool,
-        }
-        if topology is not None:
-            resources["prefer_gpu_topology"] = topology
-        if gpu_groups is not None:
-            resources["gpu_groups"] = copy.deepcopy(gpu_groups)
         return {
             "resources": resources,
             "environment": {
@@ -672,15 +637,12 @@ class ComputeService:
         description: Optional[str],
         workdir: str,
         output_dir: str,
-        slots: int,
-        pool: str,
-        topology: Optional[str],
-        gpu_groups: Optional[List[Dict[str, Any]]],
+        resources: Dict[str, Any],
         image: str,
         code_revision: Optional[str],
     ) -> Dict[str, Any]:
         config = self._base_config(
-            kind, workdir, output_dir, slots, pool, topology, gpu_groups, image, code_revision
+            workdir, output_dir, resources, image, code_revision
         )
         if kind == "generic":
             # Generic tasks have native display fields; masters without them are
@@ -715,10 +677,7 @@ class ComputeService:
         command: Any,
         workdir: str,
         output_dir: str,
-        slots: int,
-        pool: str,
-        topology: Optional[str],
-        gpu_groups: Optional[List[Dict[str, Any]]],
+        resources: Dict[str, Any],
         image: str,
         code_revision: Optional[str],
     ) -> Dict[str, Any]:
@@ -754,20 +713,6 @@ class ComputeService:
         else:
             config["description"] = description
 
-        resources = config.get("resources", {})
-        if not isinstance(resources, Mapping):
-            raise ValidationError("experiment_config.resources must be an object")
-        if "prefer_gpu_topology" in resources:
-            raise ValidationError("set prefer_gpu_topology at the top level")
-        if "gpu_groups" in resources:
-            raise ValidationError("set gpu_groups at the top level")
-        self._validate_devices(resources.get("devices"))
-        resources = copy.deepcopy(dict(resources))
-        resources.update({"slots_per_trial": slots, "resource_pool": pool})
-        if topology is not None:
-            resources["prefer_gpu_topology"] = topology
-        if gpu_groups is not None:
-            resources["gpu_groups"] = copy.deepcopy(gpu_groups)
         config["resources"] = resources
 
         environment = config.get("environment", {})
@@ -809,22 +754,6 @@ class ComputeService:
         else:
             raise ValidationError("experiment requires command or experiment_config.entrypoint")
         return config
-
-    def _validate_devices(self, devices: Any) -> None:
-        # Besides checkpoint storage and bind mounts, devices are the only experiment config
-        # entries with host paths; hyperparameters and other values pass through unchecked.
-        if devices is None:
-            return
-        if not isinstance(devices, list):
-            raise ValidationError("experiment_config.resources.devices must be a list")
-        for index, device in enumerate(devices):
-            path = f"experiment_config.resources.devices[{index}]"
-            if not isinstance(device, Mapping):
-                raise ValidationError(f"{path} must be an object")
-            self.profile.validate_host_path(device.get("host_path"), f"{path}.host_path")
-            self.profile.validate_container_path(
-                device.get("container_path"), f"{path}.container_path"
-            )
 
     @staticmethod
     def _render_entrypoint(command: Any, workdir: str, output_dir: str) -> str:
