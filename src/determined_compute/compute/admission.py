@@ -115,17 +115,11 @@ def _gpu_power_reading(value: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
 # For each GPU reading group: the response's marker, the GPU's field, the output fields with the
 # gateway's names, and how one reading's value is read.
 _GPU_READING_GROUPS: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...], Any]] = {
-    "memory": (
-        "gpuMemoryQueriedAt", "memory",
-        (("total", "total"), ("used", "used"), ("free", "free"), ("reserved", "reserved")),
-        _gpu_memory_reading,
-    ),
+    # Keep this allowlist even for masters that send live telemetry alongside specifications.
+    "memory": ("gpuMemoryQueriedAt", "memory", (("total", "total"),), _gpu_memory_reading),
     "power": (
         "gpuPowerQueriedAt", "power",
-        (
-            ("draw", "draw"), ("limit", "limit"), ("default_limit", "defaultLimit"),
-            ("enforced_limit", "enforcedLimit"),
-        ),
+        (("limit", "limit"), ("max_limit", "maxLimit")),
         _gpu_power_reading,
     ),
 }
@@ -380,8 +374,7 @@ class ResourceInspector:
         """Return conservative, per-pool capacity for a request on one agent.
 
         With include_gpu_memory or include_gpu_power, the report adds gpu_memory or gpu_power:
-        each GPU's latest readings, read with the same agents request. They are observations
-        only and never change availability.
+        each GPU's memory capacity or power limits. Neither changes availability.
         """
 
         self._validate_request(slots, pool)

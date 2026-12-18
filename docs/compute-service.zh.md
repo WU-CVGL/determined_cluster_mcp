@@ -281,20 +281,18 @@ brand 无法读取时为 `null`。`per_agent_free_gpus_by_model` 把资源池的
 计算方式与准入相同；agent 列表与资源池不一致或某个 GPU 的型号无法读取时为 `null`。这些信息都不影响
 准入。
 
-传入 `include_gpu_memory: true` 时，报告增加 `gpu_memory`，与容量使用同一次 agent 请求读取：
-`queried_at` 是 master 读取的时间；`gpus` 为各 agent（给定 `pool` 时仅该资源池）的每张 GPU 一项，
-含 `agent_id`、`uuid`、`device_id`、`model`（不是 slot 的 GPU 为 `null`）、`excluded`，以及
-`total`、`used`、`free`、`reserved`，每项为 `{bytes, sampled_at}`，没有样本时为 `null`。
-`sampled_at` 是该样本在 Prometheus 中的时间戳；对 DCGM-Exporter 而言是抓取时间，而非 DCGM 读取 GPU 的时间。读数经 master 取自集群的 DCGM-Exporter，仅供观察：显存有余
-但 slot 已占用的 GPU 仍不算容量。不提供 GPU 显存的 master 返回 `unsupported`；master 读取失败
-（例如未配置监控）时，调用以 master 的错误失败，不会改用其他来源。任务自身随时间的显存用量请用
-`compute_usage` 的 `gpu_memory_used_bytes`。
+传入 `include_gpu_memory: true` 可在 `gpu_memory` 中查看每张 GPU 的显存总量 `total`
+（`{bytes, sampled_at}`）。传入 `include_gpu_power: true` 可在 `gpu_power` 中查看当前设置的功耗上限
+`limit` 和硬件支持的最大上限 `max_limit`（`{watts, sampled_at}`）。缺失的读数为 `null`，
+包括旧版 master 或采集器没有上报的硬件上限。
 
-`include_gpu_power: true` 以同样方式、在同一次请求中增加 `gpu_power`：每张 GPU 的 `draw`（功耗）、
-`limit`（当前配置的功率上限）、`default_limit`（设备的默认功率上限，最接近 TDP 的读数，但不一定等于厂商
-标称 TDP）和 `enforced_limit`（综合各项限制后实际执行的上限），每项为 `{watts, sampled_at}` 或 `null`。
-提供 GPU 显存但不提供功率的 master 返回 `unsupported`。任务自身随时间的功耗请用 `compute_usage` 的
-`gpu_power_watts`。
+两组数据和容量共用一次 agent 请求，均包含读取时间 `queried_at` 和按 `pool`（如指定）筛选的
+`gpus` 列表。每项包含 `agent_id`、`uuid`、`device_id`、`model`（没有对应 slot 时为 `null`）和
+`excluded`。采样时间为 Prometheus 抓取时间。master 不支持某组数据时返回 `unsupported`，
+读取失败时返回 master 的错误。
+
+查看本人任务的实测用量时，调用 `compute_usage`，传入 `kind`、`id` 和需要的指标，
+例如 `gpu_memory_used_bytes` 和 `gpu_power_watts`。
 
 准入按资源池自身的方式计算 slot：已 drain 或已禁用的 slot，以及已禁用 agent 的所有 slot，都不算
 容量；正在 drain 的 slot 或 agent 只计入仍有容器占用的 slot。command、shell、generic 任务以及

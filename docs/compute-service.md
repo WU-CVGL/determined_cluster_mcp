@@ -315,24 +315,19 @@ example `{"node": {"NVIDIA CMP 170HX": 3, "NVIDIA GeForce RTX 5060 Ti": 2}}`, co
 slots as admission does; it is `null` when the agent list does not match the pool or a GPU's
 model is unreadable. None of these facts changes admission.
 
-With `include_gpu_memory: true`, the report adds `gpu_memory`, read with the same agents
-request: `queried_at`, when the master read it, and `gpus`, one entry per GPU of the agents
-(of `pool` when given) with `agent_id`, `uuid`, `device_id`, `model` (`null` for a GPU that
-is not a slot), `excluded`, and `total`, `used`, `free` and `reserved`, each
-`{bytes, sampled_at}` or `null` without a sample. `sampled_at` is the sample's timestamp
-in Prometheus, which for DCGM-Exporter is the scrape time, not when DCGM read the GPU. The readings come from the cluster's DCGM-Exporter through the master and are
-observations only: a GPU with free memory but a busy slot is still not capacity. A master
-that does not report GPU memory fails with `unsupported`; a failed read on the master, for
-example without monitoring, fails the call with the master's error, and nothing falls back
-to another source. For a task's own memory use over time, use `compute_usage` with
-`gpu_memory_used_bytes`.
+`include_gpu_memory: true` adds `gpu_memory` with total memory per GPU in `total`
+(`{bytes, sampled_at}`). `include_gpu_power: true` adds `gpu_power` with the configured
+power limit in `limit` and the hardware maximum in `max_limit` (`{watts, sampled_at}`).
+A missing reading is `null`, including the maximum on older masters or exporters.
 
-`include_gpu_power: true` adds `gpu_power` the same way, read in the same request: per GPU,
-`draw`, `limit` (the configured power limit), `default_limit` (the device's default power
-limit, the nearest reading to its TDP, which need not equal a vendor's rated TDP) and
-`enforced_limit` (the limit in effect after every constraint), each `{watts, sampled_at}` or
-`null`. A master that reports GPU memory but not power fails with `unsupported`. For a
-task's own power over time, use `compute_usage` with `gpu_power_watts`.
+Both groups use the same agents request as capacity. Each contains `queried_at` and a
+`gpus` list filtered by `pool` when supplied. Entries include `agent_id`, `uuid`,
+`device_id`, `model` (null for a GPU without a slot) and `excluded`. Sample times are
+Prometheus scrape times. An unsupported group returns `unsupported`. A failed read
+returns the master's error.
+
+For measured usage of your own task, call `compute_usage` with `kind`, `id` and metrics
+such as `gpu_memory_used_bytes` and `gpu_power_watts`.
 
 Admission counts slots as the pool does: a drained or disabled slot, and every slot of a
 disabled agent, is not capacity, and a draining slot or agent counts only the slots that

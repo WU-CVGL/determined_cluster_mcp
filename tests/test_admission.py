@@ -1579,18 +1579,14 @@ def test_gpu_memory_comes_from_the_same_agents_request():
                 "agent_id": "node01", "uuid": "GPU-a", "device_id": 0, "model": model,
                 "excluded": False,
                 "total": {"bytes": 51527024640, "sampled_at": "2026-11-17T12:57:05.742Z"},
-                "used": {"bytes": 0, "sampled_at": "2026-11-17T12:57:05.742Z"},
-                "free": None, "reserved": None,
             },
             {
                 "agent_id": "node01", "uuid": "GPU-b", "device_id": 1, "model": model,
-                "excluded": False, "total": None, "used": None, "free": None, "reserved": None,
+                "excluded": False, "total": None,
             },
             {
                 "agent_id": "node01", "uuid": "GPU-x", "device_id": -1, "model": None,
-                "excluded": True, "total": None, "used": None,
-                "free": {"bytes": 1048576, "sampled_at": "2026-11-17T12:57:06Z"},
-                "reserved": None,
+                "excluded": True, "total": None,
             },
         ],
     }
@@ -1606,14 +1602,14 @@ def test_gpu_memory_is_not_requested_by_default():
     assert client.calls[0] == ("api/v1/agents", {"limit": 0})
 
 
-def test_free_gpu_memory_does_not_make_a_busy_slot_available():
+def test_legacy_gpu_usage_is_omitted_even_for_a_busy_slot():
     measured, queried_at = gpu_memory_agent(occupied=2)
     client = MemoryClient([pool(total=2, used=2)], [measured], queried_at)
 
     report = ResourceInspector(client).resources(1, "gpu", include_gpu_memory=True)
 
     assert report["available"] is False
-    assert report["gpu_memory"]["gpus"][0]["used"]["bytes"] == 0
+    assert "used" not in report["gpu_memory"]["gpus"][0]
 
 
 def test_gpu_memory_of_other_pools_is_left_out():
@@ -1665,7 +1661,7 @@ def test_a_failed_gpu_memory_read_fails_the_request():
 )
 def test_a_malformed_gpu_memory_reading_is_an_invalid_response(reading):
     measured, queried_at = gpu_memory_agent()
-    measured["gpuTopology"]["gpus"][0]["memory"]["used"] = reading
+    measured["gpuTopology"]["gpus"][0]["memory"]["total"] = reading
     client = MemoryClient([pool(total=2)], [measured], queried_at)
 
     with pytest.raises(APIError) as caught:
@@ -1684,6 +1680,7 @@ GATEWAY_GPU_POWER = {
     "GPU-a": {
         "draw": {"watts": 221.4, "sampledAt": "2026-11-17T12:57:05.742Z"},
         "limit": {"watts": 250, "sampledAt": "2026-11-17T12:57:05.742Z"},
+        "maxLimit": {"watts": 350, "sampledAt": "2026-11-17T12:57:05.742Z"},
         "defaultLimit": {"watts": 300, "sampledAt": "2026-11-17T12:57:05.742Z"},
         "enforcedLimit": None,
     },
@@ -1744,20 +1741,16 @@ def test_gpu_memory_and_power_come_from_one_agents_request():
             {
                 "agent_id": "node01", "uuid": "GPU-a", "device_id": 0, "model": model,
                 "excluded": False,
-                "draw": {"watts": 221.4, "sampled_at": at},
                 "limit": {"watts": 250, "sampled_at": at},
-                "default_limit": {"watts": 300, "sampled_at": at},
-                "enforced_limit": None,
+                "max_limit": {"watts": 350, "sampled_at": at},
             },
             {
                 "agent_id": "node01", "uuid": "GPU-b", "device_id": 1, "model": model,
-                "excluded": False, "draw": {"watts": 0, "sampled_at": at},
-                "limit": None, "default_limit": None, "enforced_limit": None,
+                "excluded": False, "limit": None, "max_limit": None,
             },
             {
                 "agent_id": "node01", "uuid": "GPU-x", "device_id": -1, "model": None,
-                "excluded": True, "draw": None, "limit": None, "default_limit": None,
-                "enforced_limit": None,
+                "excluded": True, "limit": None, "max_limit": None,
             },
         ],
     }
@@ -1771,7 +1764,7 @@ def test_gpu_power_alone_leaves_out_gpu_memory():
 
     assert client.calls[0] == ("api/v1/agents", {"limit": 0, "includeGpuPower": "true"})
     assert "gpu_memory" not in report
-    assert report["gpu_power"]["gpus"][0]["draw"]["watts"] == 221.4
+    assert report["gpu_power"]["gpus"][0]["limit"]["watts"] == 250
 
 
 def test_a_master_with_memory_but_without_power_is_unsupported():
@@ -1787,7 +1780,17 @@ def test_a_master_with_memory_but_without_power_is_unsupported():
     assert "power" in str(caught.value)
 
 
-def test_free_power_headroom_does_not_make_a_busy_slot_available():
+def test_old_master_does_not_expose_draw_or_substitute_a_default_for_maximum():
+    measured, queried_at = gpu_power_agent()
+    del measured["gpuTopology"]["gpus"][0]["power"]["maxLimit"]
+    client = ReadingsClient([pool(total=2)], [measured], queried_at)
+    report = ResourceInspector(client).resources(include_gpu_power=True)
+    gpu = report["gpu_power"]["gpus"][0]
+    assert gpu["max_limit"] is None and gpu["limit"]["watts"] == 250
+    assert not {"draw", "default_limit", "enforced_limit"}.intersection(gpu)
+
+
+def test_power_limits_do_not_make_a_busy_slot_available():
     measured, queried_at = gpu_power_agent(occupied=2)
     client = ReadingsClient([pool(total=2, used=2)], [measured], queried_at)
 
