@@ -623,11 +623,11 @@ Determined's cluster and user defaults untouched.
   `sharing_not_applied` advisory telling the caller to call `compute_sharing_set` or
   `compute_cancel`.
 
-On a master without job privacy, `compute_sharing_get`, `compute_sharing_set`, and a
-launch with `sharing` fail with `unsupported`. A `PATCH` whose outcome is unknown (a
-transport drop after connect, a redirect, or an HTTP 5xx other than a non-proxy 501)
-fails with `submission_uncertain`; check the resulting state with `compute_sharing_get`
-or repeat `compute_sharing_set`.
+Sharing requires a master with all four policy rules. A three-rule master returns
+`unsupported` before a launch or update. A successful update must return all four
+audiences and confirm every requested boolean. If confirmation is missing or the
+outcome is uncertain, check `compute_sharing_get` after `submission_uncertain`
+before retrying.
 
 ### Shell access
 

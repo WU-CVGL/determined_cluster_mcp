@@ -1701,6 +1701,7 @@ class ComputeService:
         patch = self._validate_sharing_patch(title=title, logs=logs, config=config, resources=resources)
         kind, remote_id, entity = self._owned(kind, remote_id)
         job_id = self._job_id(entity)
+        self._require_sharing_allowed(patch)
         sharing = self.client.patch_job_sharing(job_id, **patch)
         advisories: List[Dict[str, Any]] = []
         self._append_title_hides_advisory(advisories, sharing)

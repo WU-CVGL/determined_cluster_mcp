@@ -533,10 +533,10 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
   `sharing_error` 和 `sharing_not_applied` 提示，指导调用方调用 `compute_sharing_set` 或
   `compute_cancel`。
 
-在不支持任务隐私的 master 上，`compute_sharing_get`、`compute_sharing_set` 以及带有 `sharing` 的
-提交都会以 `unsupported` 失败。结果未知的 `PATCH`（建立连接后的传输中断、重定向，或非代理 501
-以外的 HTTP 5xx）以 `submission_uncertain` 失败；可用 `compute_sharing_get` 检查结果或重试
-`compute_sharing_set`。
+共享功能要求 master 支持全部四项策略。若只支持三项，MCP 会在提交或修改前返回
+`unsupported`。修改成功需要响应包含全部四项共享范围，并逐项确认本次写入的布尔值。
+若回包无法确认写入或请求结果不明，MCP 会返回 `submission_uncertain`。重试前请用
+`compute_sharing_get` 核对实际状态。
 
 <a id="shell-access"></a>
 ### Shell 访问

@@ -1443,7 +1443,7 @@ class DeterminedAPIClient:
             parsed_warnings.append({"code": warning["code"], "message": warning["message"]})
         return {"enabled": enabled, "series": parsed, "warnings": parsed_warnings}
 
-    # Job privacy / per-job sharing (research-cluster fork 0.44.0 and later).
+    # Job privacy / per-job sharing.
 
     _JOB_CONTENT_KINDS = {
         "JOB_CONTENT_KIND_TITLE": "title",
@@ -1456,8 +1456,7 @@ class DeterminedAPIClient:
     @staticmethod
     def _job_privacy_unsupported() -> APIError:
         return APIError(
-            "This Determined master does not support job privacy. "
-            "Use a master with Resources sharing.",
+            "This Determined master does not support Resources sharing.",
             code="unsupported",
         )
 
@@ -1508,7 +1507,7 @@ class DeterminedAPIClient:
 
     @classmethod
     def _parse_job_sharing(cls, raw: Any, *, mutation: bool = False) -> Dict[str, Any]:
-        if not isinstance(raw, Mapping):
+        if not isinstance(raw, Mapping) or any(field not in raw for field in cls._SHARING_FIELDS):
             raise cls._malformed_job_privacy(
                 "Job sharing response is malformed", mutation=mutation
             )
@@ -1528,7 +1527,7 @@ class DeterminedAPIClient:
             )
         return {
             **{
-                field: cls._parse_job_audience(raw.get(field), allow_none=True, mutation=mutation)
+                field: cls._parse_job_audience(raw[field], allow_none=True, mutation=mutation)
                 for field in cls._SHARING_FIELDS
             },
             "updated_by": updated_by,
@@ -1551,6 +1550,8 @@ class DeterminedAPIClient:
                 raise APIError("Job privacy policy response is malformed", code="invalid_response")
             new_job = cls._parse_job_audience(item.get("newJobAudience"), allow_none=False)
             parsed[kind] = {"sharing_allowed": allowed, "new_job_shared": bool(new_job)}
+        if set(parsed) == {"title", "logs", "config"}:
+            raise cls._job_privacy_unsupported()
         if set(parsed) != set(cls._SHARING_FIELDS):
             raise APIError("Job privacy policy response is malformed", code="invalid_response")
         return {field: parsed[field] for field in cls._SHARING_FIELDS}
@@ -1576,8 +1577,8 @@ class DeterminedAPIClient:
                 raise self._job_privacy_unsupported() from exc
             raise
         return {
-            "sharing": self._parse_job_sharing(response.get("sharing")),
             "policy": self._parse_job_privacy_rules(response.get("rules")),
+            "sharing": self._parse_job_sharing(response.get("sharing")),
         }
 
     def patch_job_sharing(
@@ -1607,7 +1608,15 @@ class DeterminedAPIClient:
             if self._is_job_privacy_unsupported(exc, job_scoped=True):
                 raise self._job_privacy_unsupported() from exc
             raise
-        return self._parse_job_sharing(response.get("sharing"), mutation=True)
+        raw = response.get("sharing")
+        applied = self._parse_job_sharing(raw, mutation=True)
+        for field, requested in body.items():
+            # An omitted proto3 false is readable, but cannot confirm a write.
+            if applied[field] is not requested["allUsers"] or "allUsers" not in raw[field]:
+                raise SubmissionUncertainError(
+                    f"Master did not confirm {field} sharing. Check with compute_sharing_get."
+                )
+        return applied
 
 
 __all__ = ["APIError", "SubmissionUncertainError", "DeterminedAPIClient"]

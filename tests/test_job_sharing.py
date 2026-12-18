@@ -388,6 +388,54 @@ def test_client_patch_job_sharing_sends_only_specified_fields(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("patch", [{"logs": False}, {"resources": False}])
+def test_three_rule_master_is_unsupported_before_patch(monkeypatch, patch):
+    payload = policy_payload()
+    payload["rules"] = [r for r in payload["rules"] if r["kind"] != "JOB_CONTENT_KIND_RESOURCES"]
+    payload["sharing"] = {"title": None, "logs": None, "config": None}
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Response(payload))
+    monkeypatch.setattr(requests, "patch", lambda *a, **k: pytest.fail("unexpected PATCH"))
+    service = ComputeService(api_client(), make_profile())
+    monkeypatch.setattr(service, "_owned", lambda kind, rid: (kind, rid, {"jobId": JOB_ID}))
+    with pytest.raises(APIError) as read:
+        service.get_sharing("command", COMMAND_ID)
+    assert read.value.code == "unsupported"
+    with pytest.raises(APIError) as write:
+        service.set_sharing("command", COMMAND_ID, **patch)
+    assert write.value.code == "unsupported"
+
+
+def test_client_job_sharing_requires_resources_but_accepts_explicit_null(monkeypatch):
+    sharing = {"title": None, "logs": None, "config": None}
+    payload = {**policy_payload(), "sharing": sharing}
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Response(payload))
+    with pytest.raises(APIError) as caught:
+        api_client().get_job_sharing(JOB_ID)
+    assert caught.value.code == "invalid_response"
+    sharing["resources"] = None
+    assert api_client().get_job_sharing(JOB_ID)["sharing"]["resources"] is None
+
+
+@pytest.mark.parametrize(
+    ("patch", "reply"),
+    [
+        ({"logs": False}, {}),
+        ({"resources": False}, {}),
+        ({"resources": False}, {"resources": None}),
+        ({"resources": False}, {"resources": {}}),
+        ({"resources": False}, {"resources": {"allUsers": True}}),
+        ({"logs": True, "resources": False}, {"resources": {"allUsers": False}}),
+    ],
+)
+def test_client_patch_requires_confirmation_for_each_change(monkeypatch, patch, reply):
+    sharing = {"title": None, "logs": {"allUsers": False}, "config": None, **reply}
+    monkeypatch.setattr(requests, "patch", lambda *a, **k: Response({"sharing": sharing}))
+    with pytest.raises(SubmissionUncertainError) as caught:
+        api_client().patch_job_sharing(JOB_ID, **patch)
+    assert caught.value.code == "submission_uncertain"
+    assert not caught.value.retryable
+
+
 def test_client_patch_job_sharing_validates_before_sending(monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("no request may be sent")
@@ -765,7 +813,7 @@ def test_get_and_set_sharing_enforce_ownership_before_calling_sharing_api():
         service.set_sharing("command", COMMAND_ID, title=False)
     assert set_err.value.code == "ownership_mismatch"
 
-    assert not any(call[0] in {"get_job_sharing", "patch_job_sharing"} for call in client.calls)
+    assert not any(call[0] in {"get_job_privacy_policy", "get_job_sharing", "patch_job_sharing"} for call in client.calls)
 
 
 def test_set_sharing_validates_inputs_before_contacting_master():
