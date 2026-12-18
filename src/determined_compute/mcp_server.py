@@ -137,6 +137,8 @@ def create_server(
             "the request. A task that needs GPUs of certain models on one agent sets gpu_groups "
             "([{name, count, models}], counts adding up to slots, models as nvidia-smi names "
             "them); its container finds each group's GPU UUIDs in DET_GPU_GROUPS. "
+            "All task kinds accept request.resources (for example shm_size, priority, devices). "
+            "For devices, use mapped paths or exact read-only paths listed in the profile. "
             "Keep code and data on shared mounts; use storage_check/sync/fetch for file access. "
             "compute_plan renders a request without submitting it; compute_launch validates it the "
             "same way. Every launch is a new submission: the server keeps no task "
@@ -186,9 +188,10 @@ def create_server(
     async def compute_plan(request: dict[str, Any]) -> dict[str, Any]:
         """Render a request offline. Include name, description, command, workdir and output_dir.
 
-        Optional kind, slots, pool, prefer_gpu_topology, gpu_groups, image, allow_queue and
+        Optional kind, slots, pool, prefer_gpu_topology, gpu_groups, resources, image, allow_queue and
         sharing ({title, logs, config} booleans; omitted leaves Determined's defaults)
-        control execution; paths use container mounts.
+        control execution. resources.devices accepts profile read_only_devices paths or
+        {host_path, container_path, mode} objects. Set each scheduling field only once.
         """
 
         return await call(service.plan, request)
@@ -199,6 +202,7 @@ def create_server(
     async def compute_launch(request: dict[str, Any]) -> dict[str, Any]:
         """Submit a request once and return its kind and Determined id; checks capacity unless allow_queue=true.
 
+        All kinds accept request.resources as in compute_plan, including resources.devices.
         Every call is a new submission. An unconfirmed outcome has already been searched for
         by its marker; follow details.next_step: search once more after about 30 seconds and
         continue with the task if one carries the marker; otherwise report the marker and the

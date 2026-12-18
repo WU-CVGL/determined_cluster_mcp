@@ -100,6 +100,7 @@ class ComputeProfile:
     default_slots: int = 1
     shell_inactivity_seconds: Optional[int] = None
     default_sharing: Optional[Tuple[Tuple[str, bool], ...]] = None
+    read_only_devices: Tuple[str, ...] = ()
 
     @classmethod
     def from_file(cls, path: Any) -> "ComputeProfile":
@@ -124,6 +125,7 @@ class ComputeProfile:
         allowed = {
             "mounts",
             "shared_mounts",
+            "read_only_devices",
             "defaults",
             "shell_inactivity_seconds",
         }
@@ -136,6 +138,20 @@ class ComputeProfile:
             raise ValidationError("compute profile mounts must be a non-empty list")
         mounts = tuple(SharedMount.from_mapping(item, i) for i, item in enumerate(mounts_value))
         cls._validate_non_overlapping_mounts(mounts)
+
+        devices = value.get("read_only_devices", [])
+        if not isinstance(devices, list):
+            raise ValidationError("profile read_only_devices must be a list")
+        for index, path in enumerate(devices):
+            field = f"read_only_devices[{index}]"
+            if (
+                _absolute_clean_path(path, field) != path
+                or not path.startswith("/dev/")
+                or any(char in path for char in "*?[]\x00")
+            ):
+                raise ValidationError(f"{field} must be an exact device path under /dev/")
+        if len(set(devices)) != len(devices):
+            raise ValidationError("profile read_only_devices contains duplicate paths")
 
         defaults = value.get("defaults")
         if not isinstance(defaults, Mapping):
@@ -168,6 +184,7 @@ class ComputeProfile:
             default_slots=slots,
             shell_inactivity_seconds=timeout,
             default_sharing=default_sharing,
+            read_only_devices=tuple(devices),
         )
 
     def sharing_defaults(self) -> Optional[Dict[str, bool]]:

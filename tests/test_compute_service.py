@@ -1554,3 +1554,102 @@ def test_a_launch_with_gpu_groups_passes_them_to_admission(profile, command_requ
     service.launch(topology_request(command_request, "command", 2, gpu_groups=_GROUPS))
 
     assert inspector.calls[0][1]["resources"]["gpu_groups"] == _GROUPS
+
+
+_CAP = "/dev/nvidia-caps/nvidia-cap4324"
+
+
+def _device_profile(paths):
+    return ComputeProfile.from_dict({
+        "mounts": [{"host_path": "/shared/host", "container_path": "/shared/container"}],
+        "defaults": {"image": "image", "pool": "cpu", "slots": 0},
+        "read_only_devices": paths,
+    })
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_native_resources_match_plan_admission_and_launch(command_request, kind):
+    client = FakeClient()
+    inspector = ToggleInspector()
+    service = ComputeService(client, _device_profile([_CAP]), inspector)
+    slots = "slots_per_trial" if kind == "experiment" else "slots"
+    request = dict(command_request, kind=kind, resources={
+        slots: 2, "resource_pool": "gpu", "devices": [_CAP], "shm_size": "8GiB",
+        "priority": 42, "gpu_groups": _GROUPS, "prefer_gpu_topology": "strong",
+        "is_single_node": True, "native_parallel": False, "weight": 1.5, "max_slots": 4,
+    })
+    if kind == "shell":
+        request.pop("command")
+    original = copy.deepcopy(request)
+    plan = service.plan(request)
+    service.launch(request)
+    expected = dict(request["resources"], devices=[
+        {"host_path": _CAP, "container_path": _CAP, "mode": "r"},
+    ])
+    assert plan["config"]["resources"] == expected
+    assert inspector.calls[0][1]["resources"] == expected
+    assert client.launches[0][1]["resources"] == expected
+    assert plan["config"]["bind_mounts"] == [
+        {"host_path": "/shared/host", "container_path": "/shared/container"}
+    ]
+    plan["config"]["resources"]["gpu_groups"][0]["models"].clear()
+    assert request == original
+
+
+def test_merge_experiment_resources_and_keep_device_read_only(command_request):
+    device = {"host_path": _CAP, "container_path": _CAP}
+    request = dict(command_request, resources={"slots": 1, "shm_size": 65536},
+                   experiment_config={"resources": {"priority": 50, "devices": [device]}})
+    plan = ComputeService(FakeClient(), _device_profile([_CAP])).plan(request)
+    assert plan["config"]["resources"] == {
+        "slots_per_trial": 1, "resource_pool": "cpu", "priority": 50,
+        "shm_size": 65536, "devices": [dict(device, mode="r")],
+    }
+    assert "mode" not in device
+
+
+@pytest.mark.parametrize("invalid", [
+    None, "bad", {"typo": 1}, {"slots": True}, {"resource_pool": ""},
+    {"slots_per_trial": 1}, {"gpu_groups": _GROUPS}, {"prefer_gpu_topology": True},
+    {"shm_size": -1}, {"shm_size": True}, {"weight": float("inf")},
+    {"native_parallel": 1}, {"is_single_node": "yes"}, {"max_slots": 1.5},
+    {"priority": True}, {"devices": "bad"}, {"devices": [_CAP, _CAP]},
+    {"devices": ["/dev/nvidia-caps"]}, {"devices": [_CAP + "0"]},
+    {"devices": ["/dev/nvidia-caps/../nvidia-caps/nvidia-cap4324"]},
+    {"devices": [{"host_path": _CAP, "container_path": "/shared/container/node"}]},
+    {"devices": [{"host_path": "/shared/host/f", "container_path": _CAP}]},
+    {"devices": [{"host_path": _CAP, "container_path": _CAP, "mode": "rw"}]},
+    {"devices": [{"host_path": _CAP, "container_path": _CAP, "Mode": "w"}]},
+])
+def test_resources_invalid_before_admission_even_when_queueing(command_request, invalid):
+    client = FakeClient()
+    inspector = ToggleInspector()
+    service = ComputeService(client, _device_profile([_CAP]), inspector)
+    with pytest.raises(ValidationError):
+        service.launch(dict(command_request, resources=invalid, allow_queue=True))
+    assert not client.launches and not inspector.calls
+
+
+@pytest.mark.parametrize("fields", [
+    {"slots": 1, "resources": {"slots": 2}},
+    {"pool": "gpu", "resources": {"resource_pool": "other"}},
+    {"gpu_groups": _GROUPS, "resources": {"gpu_groups": _GROUPS}},
+    {"prefer_gpu_topology": False, "resources": {"prefer_gpu_topology": "soft"}},
+    {"resources": {"slots": 1, "slots_per_trial": 1}, "kind": "experiment"},
+    {"resources": {"priority": 1}, "experiment_config": {"resources": {"priority": 2}}},
+    {"resources": {"slots": 1}, "experiment_config": {"resources": {"slots_per_trial": 2}}},
+    {"experiment_config": {"resources": {"Devices": [_CAP]}}},
+    {"experiment_config": {"Resources": {"devices": [_CAP]}}},
+    {"resources": {"devices": [{"host_path": _CAP, "container_path": _CAP, "mode": "r"}]}},
+])
+def test_conflicting_or_unconfigured_resources_are_rejected(profile, command_request, fields):
+    with pytest.raises(ValidationError):
+        ComputeService(FakeClient(), profile).plan(dict(command_request, **fields))
+
+
+@pytest.mark.parametrize("paths", [
+    _CAP, [None], ["/dev/"], ["/dev/*"], ["dev/foo"], ["/dev/../dev/foo"], [_CAP, _CAP],
+])
+def test_profile_requires_exact_read_only_device_paths(paths):
+    with pytest.raises(ValidationError):
+        _device_profile(paths)
