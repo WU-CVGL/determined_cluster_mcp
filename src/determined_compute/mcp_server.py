@@ -295,9 +295,10 @@ def create_server(
     async def compute_sharing_get(kind: str, id: Union[int, str]) -> dict[str, Any]:
         """Return one owned task's job-sharing settings (title, logs, config, resources) and cluster policy.
 
-        Requires a master with Resources sharing. Each
-        sharing field is true (shared with all authenticated users), false (owner and admins
-        only), or null (unset on a task created before job privacy).
+        Requires a master with Resources sharing. Each field records the task's audience:
+        true for all authenticated users, false for the owner and admins, or null if unset.
+        For example, sharing.resources is null when the task has no explicit Resources
+        audience. Master policy and permissions determine actual visibility.
         """
 
         return await call(service.get_sharing, kind, id)

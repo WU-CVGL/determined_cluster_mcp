@@ -100,7 +100,7 @@ does not enforce an idle timeout.
 | `inherit_context` | boolean | Generic only: inherit the parent's context directory; requires `parent`; default `false` |
 | `pausable` | boolean | Generic only: the task can be paused, and resuming reruns it from the start; default `false` |
 | `preemption_timeout` | non-negative integer | Generic only: seconds a task gets to stop after a pause request; Determined's default is 0. An experiment sets it in `experiment_config` |
-| `sharing` | object or null | Optional per-job privacy settings (`{title, logs, config, resources}` booleans; `false` hides from other non-admin users, `true` shares with all users). Disabled by default: when omitted (and unset in the profile) or `null`, launches make no sharing calls and leave Determined's cluster/user defaults untouched. A per-field `null` clears that field from `defaults.sharing`. Requires the research-cluster fork 0.44.0 or later |
+| `sharing` | object or null | Optional per-job privacy settings (`{title, logs, config, resources}` booleans; `false` hides from other non-admin users, `true` shares with all users). Disabled by default: when omitted (and unset in the profile) or `null`, launches make no sharing calls and leave Determined's cluster/user defaults untouched. A per-field `null` clears that field from `defaults.sharing`. Requires a master with Resources sharing |
 
 Unknown request fields are rejected; `experiment_config` values, hyperparameters
 included, pass through unchanged and the master validates them. In auto mode,
@@ -600,9 +600,11 @@ Determined's cluster and user defaults untouched.
 
 - `compute_sharing_get(kind, id)` verifies ownership of the task, resolves its `jobId`,
   and reads `GET /api/v1/jobs/{job_id}/sharing`. It returns the task summary, `job_id`,
-  `sharing` (`title`, `logs`, `config`, `resources` as `true`, `false`, or `null` for a task created
-  before job privacy, plus `updated_by` and `updated_at`), `policy` (each kind's
-  `sharing_allowed` and `new_job_shared`), and `advisories`.
+  `sharing` (`title`, `logs`, `config`, `resources`, `updated_by` and `updated_at`),
+  `policy` (each kind's `sharing_allowed` and `new_job_shared`), and `advisories`.
+  Each audience is `true` for all authenticated users, `false` for the owner and admins,
+  or `null` if unset. For example, `sharing.resources: null` means the task has no explicit
+  Resources audience. Master policy and permissions determine who can see the charts.
 - `compute_sharing_set(kind, id, title=None, logs=None, config=None, resources=None)` requires at least
   one boolean field (strictly `true`, `false`, or `null`), verifies ownership, and calls
   `PATCH /api/v1/jobs/{job_id}/sharing` with only the specified fields. Omitted or `null`

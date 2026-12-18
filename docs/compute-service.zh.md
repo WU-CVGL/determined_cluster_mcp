@@ -95,7 +95,7 @@ shell_inactivity_seconds: 7200
 | `inherit_context` | 布尔值 | 仅 generic：继承父任务的 context 目录；要求 `parent`；默认 `false` |
 | `pausable` | 布尔值 | 仅 generic：该任务可以暂停，恢复时从头重新运行；默认 `false` |
 | `preemption_timeout` | 非负整数 | 仅 generic：收到暂停请求后任务可用于停止的秒数；Determined 默认为 0。experiment 在 `experiment_config` 中设置 |
-| `sharing` | 对象或 null | 可选的单任务隐私共享设置（`{title, logs, config, resources}` 布尔值；`false` 对其他非管理员用户隐藏，`true` 对所有用户共享）。默认不启用：省略（且配置未设置）或为 `null` 时，提交不调用任何共享接口，保持 Determined 的集群/用户默认设置。单字段设为 `null` 可清除配置 `defaults.sharing` 中对应字段。需要 research-cluster fork 0.44.0 或更高版本 |
+| `sharing` | 对象或 null | 可选的单任务隐私共享设置（`{title, logs, config, resources}` 布尔值；`false` 对其他非管理员用户隐藏，`true` 对所有用户共享）。默认不启用：省略（且配置未设置）或为 `null` 时，提交不调用任何共享接口，保持 Determined 的集群/用户默认设置。单字段设为 `null` 可清除配置 `defaults.sharing` 中对应字段。需要支持 Resources 共享的 master |
 
 服务拒绝未知字段；`experiment_config` 中的值（包括超参数）原样传递，由 master 校验。在 auto 模式中，`interactive` 优先选择 `shell`，
 其次由 `overnight` 或 `experiment_config` 选择 `experiment`，其余请求选择 `command`。
@@ -516,8 +516,10 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
 
 - `compute_sharing_get(kind, id)` 先验证任务所有权并解析 `jobId`，再读取
   `GET /api/v1/jobs/{job_id}/sharing`。返回任务摘要、`job_id`、`sharing`（`title`、`logs`、
-  `config`、`resources` 为 `true`、`false`，或对启用任务隐私前创建的任务为 `null`，另含 `updated_by` 和
-  `updated_at`）、`policy`（每类内容的 `sharing_allowed` 与 `new_job_shared`）及 `advisories`。
+  `config`、`resources`、`updated_by` 和 `updated_at`）、`policy`（每类内容的 `sharing_allowed`
+  与 `new_job_shared`）及 `advisories`。共享范围为 `true` 表示所有已登录用户，`false` 表示仅所有者
+  和管理员，`null` 表示未设置。例如，`sharing.resources: null` 表示该任务未显式设置 Resources
+  受众，实际可见性由 master 的策略和权限决定。
 - `compute_sharing_set(kind, id, title=None, logs=None, config=None, resources=None)` 要求至少提供一个布尔字段
   （严格接受 `true`、`false` 或 `null`），验证所有权后仅将指定字段发送到
   `PATCH /api/v1/jobs/{job_id}/sharing`。省略或为 `null` 的字段保持不变。集群策略禁止共享某类
