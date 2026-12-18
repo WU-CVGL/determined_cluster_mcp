@@ -54,7 +54,7 @@ _REQUEST_FIELDS = {
 }
 # Request fields that only a generic task accepts.
 _GENERIC_FIELDS = ("parent", "inherit_context", "pausable", "preemption_timeout")
-_SHARING_FIELDS = ("title", "logs", "config")
+_SHARING_FIELDS = ("title", "logs", "config", "resources")
 _TASK_KINDS = {"command", "shell", "experiment", "generic"}
 # The fork's prefer_gpu_topology values that take effect; false and null are off.
 _GPU_TOPOLOGY_PREFERENCES = ("soft", "strong")
@@ -544,7 +544,7 @@ class ComputeService:
             raise ValidationError(f"sharing has unknown fields: {sorted(unknown)}")
         if not raw:
             raise ValidationError(
-                "sharing must set at least one of title, logs, or config, or be null"
+                "sharing must set at least one of title, logs, config, or resources, or be null"
             )
         merged = dict(base)
         for field in _SHARING_FIELDS:
@@ -567,24 +567,25 @@ class ComputeService:
         title: Any = None,
         logs: Any = None,
         config: Any = None,
+        resources: Any = None,
     ) -> Dict[str, bool]:
         patch: Dict[str, bool] = {}
-        for field, value in (("title", title), ("logs", logs), ("config", config)):
+        for field, value in (("title", title), ("logs", logs), ("config", config), ("resources", resources)):
             if value is None:
                 continue
             if not isinstance(value, bool):
                 raise ValidationError(f"{field} must be a boolean or null")
             patch[field] = value
         if not patch:
-            raise ValidationError("set at least one of title, logs, or config")
+            raise ValidationError("set at least one of title, logs, config, or resources")
         return patch
 
     @staticmethod
     def _append_title_hides_advisory(
         advisories: List[Dict[str, Any]], sharing: Mapping[str, Any]
     ) -> None:
-        if sharing.get("title") is False and (
-            sharing.get("logs") is True or sharing.get("config") is True
+        if sharing.get("title") is False and any(
+            sharing.get(field) is True for field in ("logs", "config", "resources")
         ):
             if any(item.get("code") == "title_hides_logs_and_config" for item in advisories):
                 return
@@ -593,7 +594,7 @@ class ComputeService:
                     "code": "title_hides_logs_and_config",
                     "message": (
                         "Because title is hidden (false), Determined also blocks other "
-                        "non-admin users from reading this job's logs and config even when "
+                        "non-admin users from reading logs, config and resource charts even when "
                         "their own sharing flags are true."
                     ),
                 }
@@ -1692,11 +1693,12 @@ class ComputeService:
         title: Optional[bool] = None,
         logs: Optional[bool] = None,
         config: Optional[bool] = None,
+        resources: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Update one owned task's job-sharing settings; omitted fields stay unchanged."""
         kind = self._task_kind(kind)
         remote_id = self._canonical_id(kind, task_id)
-        patch = self._validate_sharing_patch(title=title, logs=logs, config=config)
+        patch = self._validate_sharing_patch(title=title, logs=logs, config=config, resources=resources)
         kind, remote_id, entity = self._owned(kind, remote_id)
         job_id = self._job_id(entity)
         sharing = self.client.patch_job_sharing(job_id, **patch)

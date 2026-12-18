@@ -1449,14 +1449,15 @@ class DeterminedAPIClient:
         "JOB_CONTENT_KIND_TITLE": "title",
         "JOB_CONTENT_KIND_LOGS": "logs",
         "JOB_CONTENT_KIND_CONFIG": "config",
+        "JOB_CONTENT_KIND_RESOURCES": "resources",
     }
-    _SHARING_FIELDS = ("title", "logs", "config")
+    _SHARING_FIELDS = tuple(_JOB_CONTENT_KINDS.values())
 
     @staticmethod
     def _job_privacy_unsupported() -> APIError:
         return APIError(
-            "This Determined master does not support job privacy; "
-            "it needs the research-cluster fork 0.44.0 or later",
+            "This Determined master does not support job privacy. "
+            "Use a master with Resources sharing.",
             code="unsupported",
         )
 
@@ -1526,9 +1527,10 @@ class DeterminedAPIClient:
                 "Job sharing response is malformed", mutation=mutation
             )
         return {
-            "title": cls._parse_job_audience(raw.get("title"), allow_none=True, mutation=mutation),
-            "logs": cls._parse_job_audience(raw.get("logs"), allow_none=True, mutation=mutation),
-            "config": cls._parse_job_audience(raw.get("config"), allow_none=True, mutation=mutation),
+            **{
+                field: cls._parse_job_audience(raw.get(field), allow_none=True, mutation=mutation)
+                for field in cls._SHARING_FIELDS
+            },
             "updated_by": updated_by,
             "updated_at": updated_at,
         }
@@ -1554,7 +1556,7 @@ class DeterminedAPIClient:
         return {field: parsed[field] for field in cls._SHARING_FIELDS}
 
     def get_job_privacy_policy(self) -> Dict[str, Dict[str, bool]]:
-        """Return the cluster job privacy policy keyed by title, logs, and config."""
+        """Return the cluster job privacy policy keyed by title, logs, config, and resources."""
         try:
             response = self._get("api/v1/job-privacy/policy")
         except APIError as exc:
@@ -1585,19 +1587,20 @@ class DeterminedAPIClient:
         title: Optional[bool] = None,
         logs: Optional[bool] = None,
         config: Optional[bool] = None,
+        resources: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Update one job's sharing settings; omitted fields stay unchanged."""
         if not isinstance(job_id, str) or not job_id:
             raise ValueError("job_id must be a non-empty string")
         body: Dict[str, Dict[str, bool]] = {}
-        for field, value in (("title", title), ("logs", logs), ("config", config)):
+        for field, value in (("title", title), ("logs", logs), ("config", config), ("resources", resources)):
             if value is None:
                 continue
             if not isinstance(value, bool):
                 raise ValueError(f"{field} must be a boolean or null")
             body[field] = {"allUsers": value}
         if not body:
-            raise ValueError("set at least one of title, logs, or config")
+            raise ValueError("set at least one of title, logs, config, or resources")
         try:
             response = self._patch(f"api/v1/jobs/{quote(job_id, safe='')}/sharing", data=body)
         except APIError as exc:

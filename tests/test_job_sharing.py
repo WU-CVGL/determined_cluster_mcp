@@ -62,6 +62,11 @@ def policy_payload(*, title_allowed=True, logs_allowed=True, config_allowed=True
                 "newJobAudience": {"allUsers": logs_new},
             },
             {
+                "kind": "JOB_CONTENT_KIND_RESOURCES",
+                "sharingAllowed": True,
+                "newJobAudience": {"allUsers": True},
+            },
+            {
                 "kind": "JOB_CONTENT_KIND_CONFIG",
                 "sharingAllowed": config_allowed,
                 "newJobAudience": {"allUsers": config_new},
@@ -114,6 +119,7 @@ class FakeClient:
             "title": {"sharing_allowed": True, "new_job_shared": True},
             "logs": {"sharing_allowed": True, "new_job_shared": True},
             "config": {"sharing_allowed": True, "new_job_shared": True},
+            "resources": {"sharing_allowed": True, "new_job_shared": True},
         }
         self.policy_error = None
         self.sharing_by_job = {}
@@ -139,18 +145,18 @@ class FakeClient:
         self.calls.append(("get_job_sharing", job_id))
         sharing = self.sharing_by_job.get(
             job_id,
-            {"title": True, "logs": True, "config": True, "updated_by": None, "updated_at": None},
+            {"title": True, "logs": True, "config": True, "resources": True, "updated_by": None, "updated_at": None},
         )
         return {"sharing": copy.deepcopy(sharing), "policy": copy.deepcopy(self.policy)}
 
-    def patch_job_sharing(self, job_id, *, title=None, logs=None, config=None):
+    def patch_job_sharing(self, job_id, *, title=None, logs=None, config=None, resources=None):
         self.calls.append(("patch_job_sharing", job_id, title, logs, config))
         if self.patch_error is not None:
             raise self.patch_error
         current = copy.deepcopy(
             self.sharing_by_job.get(
                 job_id,
-                {"title": True, "logs": True, "config": True, "updated_by": None, "updated_at": None},
+                {"title": True, "logs": True, "config": True, "resources": True, "updated_by": None, "updated_at": None},
             )
         )
         if title is not None:
@@ -159,6 +165,8 @@ class FakeClient:
             current["logs"] = logs
         if config is not None:
             current["config"] = config
+        if resources is not None:
+            current["resources"] = resources
         current["updated_by"] = 7
         current["updated_at"] = "2026-11-29T00:00:00Z"
         self.sharing_by_job[job_id] = current
@@ -224,7 +232,7 @@ class FakeClient:
 def test_client_get_job_privacy_policy_parses_rules_and_proto3_empty_audience(monkeypatch):
     payload = policy_payload(title_allowed=True, logs_allowed=True, config_allowed=False)
     payload["rules"][1]["newJobAudience"] = {}  # proto3 omitted false -> False
-    payload["rules"][2]["newJobAudience"] = {"allUsers": False}
+    payload["rules"][3]["newJobAudience"] = {"allUsers": False}
     monkeypatch.setattr(requests, "get", lambda *a, **k: Response(payload))
 
     policy = api_client().get_job_privacy_policy()
@@ -233,6 +241,7 @@ def test_client_get_job_privacy_policy_parses_rules_and_proto3_empty_audience(mo
         "title": {"sharing_allowed": True, "new_job_shared": True},
         "logs": {"sharing_allowed": True, "new_job_shared": False},
         "config": {"sharing_allowed": False, "new_job_shared": False},
+        "resources": {"sharing_allowed": True, "new_job_shared": True},
     }
 
 
@@ -292,6 +301,7 @@ def test_client_get_job_sharing_parses_all_states_including_legacy_null(monkeypa
                     "title": {"allUsers": False},
                     "logs": {},
                     "config": None,
+                    "resources": {"allUsers": True},
                     "updatedBy": 7,
                     "updatedAt": "2026-11-29T01:02:03Z",
                 },
@@ -307,10 +317,11 @@ def test_client_get_job_sharing_parses_all_states_including_legacy_null(monkeypa
         "title": False,
         "logs": False,
         "config": None,
+        "resources": True,
         "updated_by": 7,
         "updated_at": "2026-11-29T01:02:03Z",
     }
-    assert set(result["policy"]) == {"title", "logs", "config"}
+    assert set(result["policy"]) == {"title", "logs", "config", "resources"}
 
 
 @pytest.mark.parametrize(
@@ -350,6 +361,7 @@ def test_client_patch_job_sharing_sends_only_specified_fields(monkeypatch):
                     "title": {"allUsers": False},
                     "logs": {"allUsers": True},
                     "config": {"allUsers": False},
+                    "resources": {"allUsers": False},
                     "updatedBy": 7,
                     "updatedAt": "2026-11-29T00:00:00Z",
                 }
@@ -357,12 +369,12 @@ def test_client_patch_job_sharing_sends_only_specified_fields(monkeypatch):
         )
 
     monkeypatch.setattr(requests, "patch", patch)
-    result = api_client().patch_job_sharing(JOB_ID, title=False, config=False)
+    result = api_client().patch_job_sharing(JOB_ID, title=False, config=False, resources=False)
 
     assert sent == [
         (
             f"http://master:8080/api/v1/jobs/{JOB_ID}/sharing",
-            {"title": {"allUsers": False}, "config": {"allUsers": False}},
+            {"title": {"allUsers": False}, "config": {"allUsers": False}, "resources": {"allUsers": False}},
             False,
         )
     ]
@@ -370,6 +382,7 @@ def test_client_patch_job_sharing_sends_only_specified_fields(monkeypatch):
         "title": False,
         "logs": True,
         "config": False,
+        "resources": False,
         "updated_by": 7,
         "updated_at": "2026-11-29T00:00:00Z",
     }
@@ -556,6 +569,7 @@ def test_launch_with_sharing_applies_patch_using_launch_job_id(kind):
         "title": False,
         "logs": False,
         "config": False,
+        "resources": True,
         "updated_by": 7,
         "updated_at": "2026-11-29T00:00:00Z",
     }
@@ -722,10 +736,11 @@ def test_get_and_set_sharing_for_owned_task_and_advisories():
     assert updated["sharing"]["logs"] is True
     assert any(item["code"] == "title_hides_logs_and_config" for item in updated["advisories"])
 
-    all_hidden = service.set_sharing("command", COMMAND_ID, logs=False, config=False)
+    all_hidden = service.set_sharing("command", COMMAND_ID, logs=False, config=False, resources=False)
     assert all_hidden["sharing"]["title"] is False
     assert all_hidden["sharing"]["logs"] is False
     assert all_hidden["sharing"]["config"] is False
+    assert all_hidden["sharing"]["resources"] is False
     assert all_hidden["advisories"] == []
 
 
@@ -788,3 +803,26 @@ def test_get_and_set_sharing_fail_when_task_has_no_job_id():
     with pytest.raises(APIError) as set_err:
         service.set_sharing("generic", GENERIC_ID, config=False)
     assert set_err.value.code == "invalid_response"
+
+def test_resources_sharing_is_independent_of_logs():
+    client = FakeClient()
+    service = ComputeService(client, make_profile({"resources": False}))
+    request = base_request()
+    assert service.plan(request)["sharing"] == {"resources": False}
+    launched = service.launch(request)
+    assert launched["sharing"]["resources"] is False
+    assert launched["sharing"]["logs"] is True
+    result = service.set_sharing("command", launched["id"], resources=True, logs=False)
+    assert result["sharing"]["resources"] is True
+    assert result["sharing"]["logs"] is False
+
+def test_resource_sharing_obeys_policy_and_title():
+    client = FakeClient()
+    service = ComputeService(client, make_profile())
+    req = base_request(sharing={"title": False, "resources": True})
+    assert any("resource charts" in a["message"] for a in service.plan(req)["advisories"])
+    client.policy["resources"]["sharing_allowed"] = False
+    with pytest.raises(ValidationError) as denied:
+        service.launch(req)
+    assert denied.value.code == "sharing_forbidden"
+    assert not client.entities

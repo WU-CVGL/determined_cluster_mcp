@@ -64,7 +64,7 @@ class SharedMount:
         return result
 
 
-_SHARING_FIELDS = ("title", "logs", "config")
+_SHARING_FIELDS = ("title", "logs", "config", "resources")
 
 
 def _parse_default_sharing(value: Any) -> Optional[Tuple[Tuple[str, bool], ...]]:
@@ -79,7 +79,7 @@ def _parse_default_sharing(value: Any) -> Optional[Tuple[Tuple[str, bool], ...]]
         )
     if not value:
         raise ValidationError(
-            "profile defaults.sharing must set at least one of title, logs, or config, or be null"
+            "profile defaults.sharing must set at least one of title, logs, config, or resources, or be null"
         )
     items = []
     for field in _SHARING_FIELDS:

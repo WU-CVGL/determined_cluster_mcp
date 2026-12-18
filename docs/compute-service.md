@@ -70,7 +70,7 @@ The image, resource pool, and slot count are defaults that a request can overrid
 `slots` must be a non-negative integer; zero asks for CPU-only auxiliary capacity when
 the pool supports it. `defaults.sharing` is optional and disabled by default: when
 omitted or `null`, launches do not modify job sharing; when set to a non-empty object
-of `title`, `logs`, and/or `config` booleans (`false` hides from other non-admin users,
+of `title`, `logs`, `config`, and/or `resources` booleans (`false` hides from other non-admin users,
 `true` shares with all users), launches apply those settings unless overridden (or
 cleared with `sharing: null`) by the request. `shell_inactivity_seconds` is optional and advisory. The service
 does not enforce an idle timeout.
@@ -100,7 +100,7 @@ does not enforce an idle timeout.
 | `inherit_context` | boolean | Generic only: inherit the parent's context directory; requires `parent`; default `false` |
 | `pausable` | boolean | Generic only: the task can be paused, and resuming reruns it from the start; default `false` |
 | `preemption_timeout` | non-negative integer | Generic only: seconds a task gets to stop after a pause request; Determined's default is 0. An experiment sets it in `experiment_config` |
-| `sharing` | object or null | Optional per-job privacy settings (`{title, logs, config}` booleans; `false` hides from other non-admin users, `true` shares with all users). Disabled by default: when omitted (and unset in the profile) or `null`, launches make no sharing calls and leave Determined's cluster/user defaults untouched. A per-field `null` clears that field from `defaults.sharing`. Requires the research-cluster fork 0.44.0 or later |
+| `sharing` | object or null | Optional per-job privacy settings (`{title, logs, config, resources}` booleans; `false` hides from other non-admin users, `true` shares with all users). Disabled by default: when omitted (and unset in the profile) or `null`, launches make no sharing calls and leave Determined's cluster/user defaults untouched. A per-field `null` clears that field from `defaults.sharing`. Requires the research-cluster fork 0.44.0 or later |
 
 Unknown request fields are rejected; `experiment_config` values, hyperparameters
 included, pass through unchanged and the master validates them. In auto mode,
@@ -279,8 +279,8 @@ positive integer for an experiment, which can also be passed as a numeric string
 | `compute_cancel` | `kind`, `id` | Task summary, remote cancellation response, and `cancellation_acknowledged` |
 | `compute_pause` | `kind`, `id` | Experiments and generic tasks: task summary, remote response, and `pause_acknowledged` |
 | `compute_resume` | `kind`, `id` | Experiments and generic tasks: task summary, remote response, and `resume_acknowledged` |
-| `compute_sharing_get` | `kind`, `id` | Owned task's current job-sharing settings (`title`, `logs`, `config`) and the cluster job privacy policy |
-| `compute_sharing_set` | `kind`, `id`, optional `title`, `logs`, `config` | Updates one owned task's job-sharing settings (`false` hides from other non-admin users, `true` shares with all users, `null` keeps current) |
+| `compute_sharing_get` | `kind`, `id` | Owned task's current job-sharing settings (`title`, `logs`, `config`, `resources`) and the cluster job privacy policy |
+| `compute_sharing_set` | `kind`, `id`, optional `title`, `logs`, `config`, `resources` | Updates one owned task's job-sharing settings (`false` hides from other non-admin users, `true` shares with all users, `null` keeps current) |
 | `compute_list` | `kind`, optional `limit=50`, `offset=0`, `marker`, `states` | One page of the account's tasks, newest first; with `states`, only experiments or generic tasks in those states; with `marker`, the tasks on that page whose config carries it |
 | `compute_shell_connect` | `id`, optional `local_port`, `wait_seconds=0` (up to 600) | Opens or returns a local SSH tunnel to one of the account's running shells; see [shell access](#shell-access) |
 | `compute_shell_disconnect` | `id` | Closes that tunnel and deletes the shell's key file; the shell keeps running. Returns `disconnected` and, when it was, `files`: `removed`, or `kept` when the directory may now belong to another server |
@@ -588,14 +588,10 @@ slots free.
 
 ### Job sharing (privacy)
 
-Job privacy requires a master from the research-cluster fork 0.44.0 or later. It controls
-whether users other than the job's owner and cluster administrators may read three kinds
-of a job's content: `title` (name, description, labels, and notes), `logs` (task logs and
-free-text failure reasons), and `config`. A job's existence, ID, type, owner, pool, slots,
-queue position, and state stay visible. Under Determined's rule, hiding `title` also
-blocks other non-admin users from reading `logs` and `config`, even when their own flags
-are `true`, because logs and configs carry the job's name; the service adds a
-`title_hides_logs_and_config` advisory when that combination is configured or observed.
+Job sharing requires a master with Resources sharing. `sharing.resources` controls the
+WebUI charts and their allocation list independently of `sharing.logs`. Hiding `title`
+also hides logs, config and resources from other non-admin users. `compute_usage`
+still reads only your own tasks. `request.resources` controls scheduling.
 
 Job sharing is **not enabled by default**: when neither the request nor `defaults.sharing`
 in the compute profile sets `sharing` (or the request sets `sharing: null`), `compute_plan`
@@ -604,10 +600,10 @@ Determined's cluster and user defaults untouched.
 
 - `compute_sharing_get(kind, id)` verifies ownership of the task, resolves its `jobId`,
   and reads `GET /api/v1/jobs/{job_id}/sharing`. It returns the task summary, `job_id`,
-  `sharing` (`title`, `logs`, `config` as `true`, `false`, or `null` for a task created
+  `sharing` (`title`, `logs`, `config`, `resources` as `true`, `false`, or `null` for a task created
   before job privacy, plus `updated_by` and `updated_at`), `policy` (each kind's
   `sharing_allowed` and `new_job_shared`), and `advisories`.
-- `compute_sharing_set(kind, id, title=None, logs=None, config=None)` requires at least
+- `compute_sharing_set(kind, id, title=None, logs=None, config=None, resources=None)` requires at least
   one boolean field (strictly `true`, `false`, or `null`), verifies ownership, and calls
   `PATCH /api/v1/jobs/{job_id}/sharing` with only the specified fields. Omitted or `null`
   fields stay unchanged. Setting a field to `true` when cluster policy forbids sharing it
