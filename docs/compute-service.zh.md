@@ -528,10 +528,13 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
   服务立即调用 `PATCH /api/v1/jobs/{job_id}/sharing`，并返回 `sharing_applied: true` 和 `sharing`。
   由于 Determined 在任务入库时先按集群/用户默认值写入共享属性，若默认值为公开，则在 patch 生效前
   存在短暂可见窗口（由 `job_sharing_after_launch` 提示说明）；如需彻底避免该窗口，请在 Determined
-  中配置新任务的默认隐藏策略。若任务已创建但随后的 patch 失败，`compute_launch` 仍返回已创建任务的
-  `kind`、`id` 和 `submission_marker`，同时附带 `sharing_applied: false`、`sharing: null`、
-  `sharing_error` 和 `sharing_not_applied` 提示，指导调用方调用 `compute_sharing_set` 或
-  `compute_cancel`。
+  中配置新任务的默认隐藏策略。
+- 若共享设置写入失败或无法确认，`compute_launch` 保留已创建任务的 `kind`、`id` 和
+  `submission_marker`，并返回 `sharing: null` 和 `sharing_error`。
+  - `sharing_applied: null` 和 `sharing_uncertain` 表示写入可能已成功。先调用
+    `compute_sharing_get(kind, id)` 回读，仅在实际设置与请求不符时考虑重试。
+  - `sharing_applied: false` 和 `sharing_not_applied` 表示写入已被明确拒绝或未能发出。
+    任务可能仍沿用默认共享设置。
 
 共享功能要求 master 支持全部四项策略。若只支持三项，MCP 会在提交或修改前返回
 `unsupported`。修改成功需要响应包含全部四项共享范围，并逐项确认本次写入的布尔值。

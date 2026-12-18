@@ -678,22 +678,51 @@ def test_launch_with_sharing_refuses_before_creating_task_when_policy_forbids_tr
     assert launched["sharing"]["config"] is False
 
 
-def test_launch_reports_sharing_not_applied_without_losing_created_task():
-    client = FakeClient()
-    client.patch_error = SubmissionUncertainError("patch timed out")
+@pytest.mark.parametrize("lookup", [False, True])
+def test_launch_with_lost_sharing_reply_advises_readback(monkeypatch, lookup):
+    class LostReplyClient(FakeClient):
+        def patch_job_sharing(self, job_id, **kwargs):
+            super().patch_job_sharing(job_id, **kwargs)
+            raise SubmissionUncertainError("patch timed out")
+
+    client = LostReplyClient()
+    if lookup:
+        monkeypatch.setattr(service_module, "_LOOKUP_SPACING_SECONDS", 0.0)
+        client.launch_error = SubmissionUncertainError("launch reply lost")
     service = ComputeService(client, make_profile())
 
-    launched = service.launch(
-        base_request(sharing={"title": False, "logs": False, "config": False})
-    )
+    launched = service.launch(base_request(sharing={"resources": False}))
 
     assert launched["kind"] == "command"
     assert launched["id"]
     assert launched["submission_marker"].startswith("determined-compute:")
-    assert launched["sharing_applied"] is False
+    if lookup:
+        assert launched["confirmation"] == "lookup"
+    assert launched["sharing_applied"] is None
     assert launched["sharing"] is None
     assert launched["sharing_error"]["code"] == "submission_uncertain"
-    assert any(item["code"] == "sharing_not_applied" for item in launched["advisories"])
+    assert launched["sharing_error"]["retryable"] is False
+    advisories = {item["code"]: item["message"] for item in launched["advisories"]}
+    assert "sharing_not_applied" not in advisories
+    readback = f"compute_sharing_get(kind='command', id={launched['id']!r})"
+    assert readback in advisories["sharing_uncertain"]
+    assert "compute_sharing_set" not in str(launched)
+    assert "compute_cancel" not in str(launched)
+    current = service.get_sharing(launched["kind"], launched["id"])
+    assert current["sharing"]["resources"] is False
+    assert sum(call[0] == "patch_job_sharing" for call in client.calls) == 1
+
+
+def test_launch_reports_definite_sharing_rejection():
+    client = FakeClient()
+    client.patch_error = APIError("sharing forbidden", code=403)
+    launched = ComputeService(client, make_profile()).launch(base_request(sharing={"logs": True}))
+
+    assert launched["sharing_applied"] is False
+    assert launched["sharing_error"]["code"] == 403
+    codes = {item["code"] for item in launched["advisories"]}
+    assert "sharing_not_applied" in codes
+    assert "sharing_uncertain" not in codes
 
 
 def test_launch_reports_sharing_not_applied_when_task_has_no_job_id():

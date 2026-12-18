@@ -617,11 +617,14 @@ Determined's cluster and user defaults untouched.
   Because Determined stamps new jobs with cluster/user defaults at creation time, there is
   a brief window before the patch takes effect if those defaults are public (noted by the
   `job_sharing_after_launch` advisory); configure new-job defaults in Determined to avoid
-  any window. If the post-launch patch fails after the task was already created,
-  `compute_launch` still returns the created task's `kind`, `id`, and `submission_marker`,
-  with `sharing_applied: false`, `sharing: null`, `sharing_error`, and a
-  `sharing_not_applied` advisory telling the caller to call `compute_sharing_set` or
-  `compute_cancel`.
+  any window.
+- If the sharing update fails or cannot be confirmed, `compute_launch` keeps the created
+  task's `kind`, `id` and `submission_marker` and returns `sharing: null` and `sharing_error`.
+  - `sharing_applied: null` and `sharing_uncertain` mean the update may have succeeded.
+    Call `compute_sharing_get(kind, id)` first. Retry only if the settings differ from
+    the request.
+  - `sharing_applied: false` and `sharing_not_applied` mean the update was rejected
+    or could not be sent. The task may still use its default settings.
 
 Sharing requires a master with all four policy rules. A three-rule master returns
 `unsupported` before a launch or update. A successful update must return all four

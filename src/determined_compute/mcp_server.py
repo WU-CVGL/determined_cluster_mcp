@@ -199,7 +199,10 @@ def create_server(
     async def compute_launch(request: dict[str, Any]) -> dict[str, Any]:
         """Submit a request once and return its kind and Determined id; checks capacity unless allow_queue=true.
 
-        Every call is a new submission. An unconfirmed outcome has already been searched for
+        If sharing_applied is null, the task exists. Read compute_sharing_get(kind, id)
+        before deciding whether to retry the sharing update.
+
+        Every call is a new submission. An unconfirmed launch has already been searched for
         by its marker; follow details.next_step: search once more after about 30 seconds and
         continue with the task if one carries the marker; otherwise report the marker and the
         request to the user and end your turn. Never launch again on your own.

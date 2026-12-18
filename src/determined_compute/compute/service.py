@@ -502,10 +502,9 @@ class ComputeService:
                 {
                     "code": "job_sharing_after_launch",
                     "message": (
-                        "Sharing is applied right after the task is created (Determined stamps "
-                        "new jobs with cluster and user defaults first). If cluster or user "
-                        "defaults are public, there is a brief window before the update takes "
-                        "effect; set new-job defaults in Determined to avoid any window."
+                        "Determined creates the task with cluster and user defaults before "
+                        "the sharing update. Public defaults can expose content until the update "
+                        "takes effect. Set private new-job defaults to avoid this window."
                     ),
                 }
             )
@@ -943,24 +942,34 @@ class ComputeService:
                 job_id = self._job_id(fetched)
             applied = self.client.patch_job_sharing(job_id, **sharing)
         except (APIError, ValueError) as exc:
-            result["sharing_applied"] = False
+            uncertain = isinstance(exc, SubmissionUncertainError)
+            result["sharing_applied"] = None if uncertain else False
             result["sharing"] = None
             result["sharing_error"] = {
                 "code": getattr(exc, "code", "internal_error"),
                 "message": str(exc),
                 "retryable": bool(getattr(exc, "retryable", False)),
             }
-            result["advisories"].append(
-                {
+            if uncertain:
+                advisory = {
+                    "code": "sharing_uncertain",
+                    "message": (
+                        f"The {kind} was created. The sharing update may have succeeded. "
+                        f"Call compute_sharing_get(kind={kind!r}, id={result['id']!r}) "
+                        "first. Retry only if the settings differ from the request."
+                    ),
+                }
+            else:
+                advisory = {
                     "code": "sharing_not_applied",
                     "message": (
                         f"The {kind} was created, but applying sharing failed ({exc}). "
-                        "It may still have Determined's default sharing; call "
+                        "It may still have Determined's default sharing. Call "
                         f"compute_sharing_set(kind={kind!r}, id={result['id']!r}, ...) "
                         "to apply sharing or compute_cancel to stop it."
                     ),
                 }
-            )
+            result["advisories"].append(advisory)
             return
         result["sharing_applied"] = True
         result["sharing"] = applied
