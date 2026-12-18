@@ -361,10 +361,10 @@ def create_server(
             with "strong" and 2 or more slots each pool adds max_numa_node_free_slots and
             max_numa_node_slots. Pass the request's gpu_groups ([{name, count, models}], counts
             adding up to slots) to check for one agent with free GPUs for every group.
-            include_gpu_memory adds gpu_memory: each GPU's total, used, free and reserved
-            bytes; include_gpu_power adds gpu_power: draw, limit (configured), default_limit
-            and enforced_limit watts. Each reading has sampled_at and is null without a
-            sample; availability still comes from slots.
+            include_gpu_memory adds gpu_memory with total bytes per GPU. include_gpu_power adds
+            gpu_power with limit (configured) and max_limit (hardware maximum) in watts per
+            GPU. Missing readings are null. For your own task's usage, call compute_usage
+            with kind and id. Availability comes from slots.
             """
             return await call(
                 resource_inspector.resources, slots, pool, prefer_gpu_topology, gpu_groups,

@@ -6,7 +6,6 @@ changes the requested resource pool and never treats utilization as capacity.
 
 from __future__ import annotations
 
-import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -96,11 +95,10 @@ def _gpu_memory_reading(value: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """{bytes, sampled_at}; the gateway encodes int64 bytes as a string."""
 
     raw = value.get("bytes")
-    if isinstance(raw, str) and raw.isdigit():
-        return {"bytes": int(raw)}
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-        return {"bytes": raw}
-    return None
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or len(raw) > 19:
+        return None
+    size = int(raw)
+    return {"bytes": size} if size < 2**63 else None
 
 
 def _gpu_power_reading(value: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -109,25 +107,13 @@ def _gpu_power_reading(value: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     raw = value.get("watts")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    return {"watts": raw} if math.isfinite(raw) and raw >= 0 else None
+    return {"watts": raw} if 0 <= raw <= 10_000 else None
 
 
-# For each GPU reading group: the response's marker, the GPU's field, the output fields with the
-# gateway's names, and how one reading's value is read.
-_GPU_READING_GROUPS: Dict[str, Tuple[str, str, Tuple[Tuple[str, str], ...], Any]] = {
-    "memory": (
-        "gpuMemoryQueriedAt", "memory",
-        (("total", "total"), ("used", "used"), ("free", "free"), ("reserved", "reserved")),
-        _gpu_memory_reading,
-    ),
-    "power": (
-        "gpuPowerQueriedAt", "power",
-        (
-            ("draw", "draw"), ("limit", "limit"), ("default_limit", "defaultLimit"),
-            ("enforced_limit", "enforcedLimit"),
-        ),
-        _gpu_power_reading,
-    ),
+# Gateway field names and their MCP equivalents. JSONPb emits null for missing samples.
+_GPU_READING_GROUPS = {
+    "memory": ("gpuMemoryQueriedAt", {"total": "total"}, _gpu_memory_reading),
+    "power": ("gpuPowerQueriedAt", {"limit": "limit", "maxLimit": "max_limit"}, _gpu_power_reading),
 }
 
 
@@ -136,10 +122,10 @@ def _gpu_readings(
 ) -> Dict[str, Any]:
     """Each GPU's memory or power readings from the same agents response as the capacity report."""
 
-    marker, gpu_field, fields, read = _GPU_READING_GROUPS[group]
+    marker, fields, read = _GPU_READING_GROUPS[group]
     queried_at = agents_value.get(marker)
     if not isinstance(queried_at, str) or not queried_at:
-        raise APIError(f"the Determined master does not report GPU {group}", code="unsupported")
+        raise _invalid_gpu_readings(group)
     gpus = []
     for agent in agents:
         if not isinstance(agent, Mapping):
@@ -150,16 +136,18 @@ def _gpu_readings(
         topology = agent.get("gpuTopology")
         if topology is None:
             continue
-        if not isinstance(topology, Mapping) or not isinstance(topology.get("gpus") or [], list):
+        if not isinstance(topology, Mapping) or not isinstance(topology.get("gpus"), list):
             raise _invalid_gpu_readings(group)
         models = {}
         for slot in (_slots(agent.get("slots")) or []):
             device = slot.get("device")
             if isinstance(device, Mapping) and isinstance(device.get("uuid"), str):
                 models[device["uuid"]] = device.get("brand")
-        for gpu in topology.get("gpus") or []:
-            readings = gpu.get(gpu_field) if isinstance(gpu, Mapping) else None
-            if not isinstance(readings, Mapping) or not isinstance(gpu.get("uuid"), str):
+        for gpu in topology["gpus"]:
+            if not isinstance(gpu, Mapping) or not isinstance(gpu.get("uuid"), str):
+                raise _invalid_gpu_readings(group)
+            readings = gpu.get(group)
+            if not isinstance(readings, Mapping) or readings.keys() != fields.keys():
                 raise _invalid_gpu_readings(group)
             entry: Dict[str, Any] = {
                 "agent_id": agent.get("id"),
@@ -168,13 +156,15 @@ def _gpu_readings(
                 "model": models.get(gpu["uuid"]),
                 "excluded": gpu.get("excluded") is True,
             }
-            for name, wire in fields:
-                value = readings.get(wire)
+            for wire, name in fields.items():
+                value = readings[wire]
                 if value is None:
                     entry[name] = None
                     continue
-                reading = read(value) if isinstance(value, Mapping) else None
-                sampled_at = value.get("sampledAt") if isinstance(value, Mapping) else None
+                if not isinstance(value, Mapping):
+                    raise _invalid_gpu_readings(group)
+                reading = read(value)
+                sampled_at = value.get("sampledAt")
                 if reading is None or not isinstance(sampled_at, str) or not sampled_at:
                     raise _invalid_gpu_readings(group)
                 entry[name] = {**reading, "sampled_at": sampled_at}
@@ -380,8 +370,7 @@ class ResourceInspector:
         """Return conservative, per-pool capacity for a request on one agent.
 
         With include_gpu_memory or include_gpu_power, the report adds gpu_memory or gpu_power:
-        each GPU's latest readings, read with the same agents request. They are observations
-        only and never change availability.
+        each GPU's memory capacity or power limits. Neither changes availability.
         """
 
         self._validate_request(slots, pool)
@@ -421,11 +410,10 @@ class ResourceInspector:
         if include_gpu_power:
             agents_params["includeGpuPower"] = "true"
         agents_value = self.client._get("api/v1/agents", params=agents_params)
-        pools_value = self.client._get("api/v1/resource-pools", params={"limit": 0})
-        pools = pools_value.get("resourcePools") if isinstance(pools_value, Mapping) else None
         agents = agents_value.get("agents") if isinstance(agents_value, Mapping) else None
-        if not isinstance(pools, list) or not isinstance(agents, list):
-            raise APIError(
+
+        def capacity_error() -> APIError:
+            return APIError(
                 "cluster capacity statistics are unavailable",
                 code="capacity_unknown",
                 details={
@@ -435,11 +423,19 @@ class ResourceInspector:
                     "candidate_pools": [],
                 },
             )
-        readings = {
-            f"gpu_{group}": _gpu_readings(group, agents_value, agents, pool)
-            for group, wanted in (("memory", include_gpu_memory), ("power", include_gpu_power))
-            if wanted
-        }
+
+        if not isinstance(agents, list):
+            raise capacity_error()
+        readings = {}
+        if include_gpu_memory:
+            readings["gpu_memory"] = _gpu_readings("memory", agents_value, agents, pool)
+        if include_gpu_power:
+            readings["gpu_power"] = _gpu_readings("power", agents_value, agents, pool)
+
+        pools_value = self.client._get("api/v1/resource-pools", params={"limit": 0})
+        pools = pools_value.get("resourcePools") if isinstance(pools_value, Mapping) else None
+        if not isinstance(pools, list):
+            raise capacity_error()
 
         assessments = []
         refusals: Dict[str, str] = {}
