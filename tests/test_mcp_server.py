@@ -95,8 +95,8 @@ class FakeService:
             "advisories": [],
         }
 
-    def set_sharing(self, kind, task_id, *, title=None, logs=None, config=None):
-        self.calls.append(("set_sharing", kind, task_id, title, logs, config))
+    def set_sharing(self, kind, task_id, *, title=None, logs=None, config=None, resources=None):
+        self.calls.append(("set_sharing", kind, task_id, title, logs, config, resources))
         return {
             "kind": kind,
             "id": task_id,
@@ -105,6 +105,7 @@ class FakeService:
                 "title": True if title is None else title,
                 "logs": True if logs is None else logs,
                 "config": True if config is None else config,
+                "resources": True if resources is None else resources,
                 "updated_by": 7,
                 "updated_at": "2026-11-29T00:00:00Z",
             },
@@ -715,7 +716,7 @@ def test_sharing_tools_schemas_annotations_and_strict_booleans():
             assert get_tool.annotations.open_world_hint is True
 
             assert set(set_tool.input_schema["required"]) == {"kind", "id"}
-            for field in ("title", "logs", "config"):
+            for field in ("title", "logs", "config", "resources"):
                 assert set_tool.input_schema["properties"][field]["default"] is None
             assert set_tool.annotations.read_only_hint is False
             assert set_tool.annotations.destructive_hint is False
@@ -727,11 +728,12 @@ def test_sharing_tools_schemas_annotations_and_strict_booleans():
             assert _structured(got)["job_id"] == "job-1"
             updated = await client.call_tool(
                 "compute_sharing_set",
-                {"kind": "experiment", "id": 12, "title": False, "logs": False, "config": False},
+                {"kind": "experiment", "id": 12, "title": False, "logs": False, "config": False, "resources": True},
             )
             assert _structured(updated)["sharing"]["title"] is False
             assert _structured(updated)["sharing"]["logs"] is False
             assert _structured(updated)["sharing"]["config"] is False
+            assert _structured(updated)["sharing"]["resources"] is True
 
             # Strict boolean validator refuses ints and strings instead of coercing them.
             for bad in (0, 1, "false", "true"):
@@ -741,7 +743,7 @@ def test_sharing_tools_schemas_annotations_and_strict_booleans():
                 assert rejected.is_error is True
 
         assert ("get_sharing", "command", COMMAND_ID) in service.calls
-        assert ("set_sharing", "experiment", 12, False, False, False) in service.calls
+        assert ("set_sharing", "experiment", 12, False, False, False, True) in service.calls
         assert len(service.calls) == 2
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))

@@ -64,7 +64,7 @@ shell_inactivity_seconds: 7200
 
 镜像、资源池和 slot 数量是请求可以覆盖的默认值。`slots` 必须是非负整数；若资源池支持，
 零表示请求 CPU-only 的辅助容器容量。`defaults.sharing` 可选且默认不启用：省略或设为 `null`
-时，提交不会修改任务共享设置；设置为包含 `title`、`logs` 和/或 `config` 布尔值的非空对象
+时，提交不会修改任务共享设置；设置为包含 `title`、`logs`、`config` 和/或 `resources` 布尔值的非空对象
 （`false` 对其他非管理员用户隐藏，`true` 对所有用户共享）时，提交会按该默认值设置共享，请求也可
 逐项覆盖或用 `sharing: null` 取消。`shell_inactivity_seconds` 可省略，并且只作为提示；
 服务本身不强制 shell 空闲超时。
@@ -95,7 +95,7 @@ shell_inactivity_seconds: 7200
 | `inherit_context` | 布尔值 | 仅 generic：继承父任务的 context 目录；要求 `parent`；默认 `false` |
 | `pausable` | 布尔值 | 仅 generic：该任务可以暂停，恢复时从头重新运行；默认 `false` |
 | `preemption_timeout` | 非负整数 | 仅 generic：收到暂停请求后任务可用于停止的秒数；Determined 默认为 0。experiment 在 `experiment_config` 中设置 |
-| `sharing` | 对象或 null | 可选的单任务隐私共享设置（`{title, logs, config}` 布尔值；`false` 对其他非管理员用户隐藏，`true` 对所有用户共享）。默认不启用：省略（且配置未设置）或为 `null` 时，提交不调用任何共享接口，保持 Determined 的集群/用户默认设置。单字段设为 `null` 可清除配置 `defaults.sharing` 中对应字段。需要 research-cluster fork 0.44.0 或更高版本 |
+| `sharing` | 对象或 null | 可选的单任务隐私共享设置（`{title, logs, config, resources}` 布尔值；`false` 对其他非管理员用户隐藏，`true` 对所有用户共享）。默认不启用：省略（且配置未设置）或为 `null` 时，提交不调用任何共享接口，保持 Determined 的集群/用户默认设置。单字段设为 `null` 可清除配置 `defaults.sharing` 中对应字段。需要支持 Resources 共享的 master |
 
 服务拒绝未知字段；`experiment_config` 中的值（包括超参数）原样传递，由 master 校验。在 auto 模式中，`interactive` 优先选择 `shell`，
 其次由 `overnight` 或 `experiment_config` 选择 `experiment`，其余请求选择 `command`。
@@ -251,8 +251,8 @@ Determined 自身的任务 ID：command、shell 和 generic 任务为 UUID，exp
 | `compute_cancel` | `kind`、`id` | 任务摘要、远端取消响应和 `cancellation_acknowledged` |
 | `compute_pause` | `kind`、`id` | experiment 和 generic 任务：任务摘要、远端响应和 `pause_acknowledged` |
 | `compute_resume` | `kind`、`id` | experiment 和 generic 任务：任务摘要、远端响应和 `resume_acknowledged` |
-| `compute_sharing_get` | `kind`、`id` | 该账户某个任务当前的共享设置（`title`、`logs`、`config`）及集群隐私策略 |
-| `compute_sharing_set` | `kind`、`id`，可选 `title`、`logs`、`config` | 修改该账户某个任务的共享设置（`false` 对其他非管理员用户隐藏，`true` 对所有用户共享，`null` 保持不变） |
+| `compute_sharing_get` | `kind`、`id` | 该账户某个任务当前的共享设置（`title`、`logs`、`config`、`resources`）及集群隐私策略 |
+| `compute_sharing_set` | `kind`、`id`，可选 `title`、`logs`、`config`、`resources` | 修改该账户某个任务的共享设置（`false` 对其他非管理员用户隐藏，`true` 对所有用户共享，`null` 保持不变） |
 | `compute_list` | `kind`，可选 `limit=50`、`offset=0`、`marker`、`states` | 当前账户的一页任务，最新的在前；指定 `states` 时只列出处于这些状态的 experiment 或 generic 任务；指定 `marker` 时返回该页中配置带有该标记的任务 |
 | `compute_shell_connect` | `id`，可选 `local_port`、`wait_seconds=0`（最多 600） | 为该账户某个正在运行的 shell 打开或返回本地 SSH 隧道；见[shell 访问](#shell-access) |
 | `compute_shell_disconnect` | `id` | 关闭该隧道并删除该 shell 的密钥文件；shell 继续运行。返回 `disconnected`，确有隧道时还返回 `files`：`removed`，或在该目录现在可能属于另一个 server 时为 `kept` |
@@ -506,12 +506,9 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
 <a id="job-sharing-privacy"></a>
 ### 任务共享（隐私）
 
-任务隐私需要 research-cluster fork 0.44.0 或更高版本的 master。它控制除任务所有者和集群管理员
-之外的用户能否读取任务的三类内容：`title`（名称、描述、标签和备注）、`logs`（任务日志与自由文本
-失败原因）以及 `config`。任务的存在性、ID、类型、所有者、资源池、slot、排队位置和状态保持可见。
-按照 Determined 的规则，只要隐藏了 `title`，由于日志和配置中包含任务名，其他非管理员用户也会被
-禁止读取 `logs` 和 `config`（即使它们各自的标志为 `true`）；出现该组合时，服务会附加
-`title_hides_logs_and_config` 提示。
+任务共享需要支持 Resources 共享的 master。`sharing.resources` 控制网页上的资源曲线和分配列表，
+与 `sharing.logs` 独立。隐藏 `title` 时，其他非管理员用户也无法查看日志、配置和资源曲线。
+`compute_usage` 仍只查询本人任务。`request.resources` 用于调度。
 
 任务共享**默认不启用**：当请求和计算配置的 `defaults.sharing` 都未设置 `sharing`（或请求显式传入
 `sharing: null`）时，`compute_plan` 不包含 `sharing`，`compute_launch` 也不发出任何任务隐私 API
@@ -519,9 +516,11 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
 
 - `compute_sharing_get(kind, id)` 先验证任务所有权并解析 `jobId`，再读取
   `GET /api/v1/jobs/{job_id}/sharing`。返回任务摘要、`job_id`、`sharing`（`title`、`logs`、
-  `config` 为 `true`、`false`，或对启用任务隐私前创建的任务为 `null`，另含 `updated_by` 和
-  `updated_at`）、`policy`（每类内容的 `sharing_allowed` 与 `new_job_shared`）及 `advisories`。
-- `compute_sharing_set(kind, id, title=None, logs=None, config=None)` 要求至少提供一个布尔字段
+  `config`、`resources`、`updated_by` 和 `updated_at`）、`policy`（每类内容的 `sharing_allowed`
+  与 `new_job_shared`）及 `advisories`。共享范围为 `true` 表示所有已登录用户，`false` 表示仅所有者
+  和管理员，`null` 表示未设置。例如，`sharing.resources: null` 表示该任务未显式设置 Resources
+  受众，实际可见性由 master 的策略和权限决定。
+- `compute_sharing_set(kind, id, title=None, logs=None, config=None, resources=None)` 要求至少提供一个布尔字段
   （严格接受 `true`、`false` 或 `null`），验证所有权后仅将指定字段发送到
   `PATCH /api/v1/jobs/{job_id}/sharing`。省略或为 `null` 的字段保持不变。集群策略禁止共享某类
   内容时，将其设为 `true` 会被 master 拒绝；设为 `false`（隐藏）对任务所有者始终允许。
@@ -531,15 +530,18 @@ HTTP 400，在另一个暂停、恢复或终止进行中时返回 HTTP 409；这
   服务立即调用 `PATCH /api/v1/jobs/{job_id}/sharing`，并返回 `sharing_applied: true` 和 `sharing`。
   由于 Determined 在任务入库时先按集群/用户默认值写入共享属性，若默认值为公开，则在 patch 生效前
   存在短暂可见窗口（由 `job_sharing_after_launch` 提示说明）；如需彻底避免该窗口，请在 Determined
-  中配置新任务的默认隐藏策略。若任务已创建但随后的 patch 失败，`compute_launch` 仍返回已创建任务的
-  `kind`、`id` 和 `submission_marker`，同时附带 `sharing_applied: false`、`sharing: null`、
-  `sharing_error` 和 `sharing_not_applied` 提示，指导调用方调用 `compute_sharing_set` 或
-  `compute_cancel`。
+  中配置新任务的默认隐藏策略。
+- 若共享设置写入失败或无法确认，`compute_launch` 保留已创建任务的 `kind`、`id` 和
+  `submission_marker`，并返回 `sharing: null` 和 `sharing_error`。
+  - `sharing_applied: null` 和 `sharing_uncertain` 表示写入可能已成功。先调用
+    `compute_sharing_get(kind, id)` 回读，仅在实际设置与请求不符时考虑重试。
+  - `sharing_applied: false` 和 `sharing_not_applied` 表示写入已被明确拒绝或未能发出。
+    任务可能仍沿用默认共享设置。
 
-在不支持任务隐私的 master 上，`compute_sharing_get`、`compute_sharing_set` 以及带有 `sharing` 的
-提交都会以 `unsupported` 失败。结果未知的 `PATCH`（建立连接后的传输中断、重定向，或非代理 501
-以外的 HTTP 5xx）以 `submission_uncertain` 失败；可用 `compute_sharing_get` 检查结果或重试
-`compute_sharing_set`。
+共享功能要求 master 支持全部四项策略。若只支持三项，MCP 会在提交或修改前返回
+`unsupported`。修改成功需要响应包含全部四项共享范围，并逐项确认本次写入的布尔值。
+若回包无法确认写入或请求结果不明，MCP 会返回 `submission_uncertain`。重试前请用
+`compute_sharing_get` 核对实际状态。
 
 <a id="shell-access"></a>
 ### Shell 访问
