@@ -283,13 +283,12 @@ brand 无法读取时为 `null`。`per_agent_free_gpus_by_model` 把资源池的
 
 传入 `include_gpu_memory: true` 可在 `gpu_memory` 中查看每张 GPU 的显存总量 `total`
 （`{bytes, sampled_at}`）。传入 `include_gpu_power: true` 可在 `gpu_power` 中查看当前设置的功耗上限
-`limit` 和硬件支持的最大上限 `max_limit`（`{watts, sampled_at}`）。缺失的读数为 `null`，
-包括旧版 master 或采集器没有上报的硬件上限。
+`limit` 和硬件支持的最大上限 `max_limit`（`{watts, sampled_at}`）。未采集到的读数为 `null`。
+GPU 规格字段缺失或多余时，调用直接返回 `invalid_response`。
 
 两组数据和容量共用一次 agent 请求，均包含读取时间 `queried_at` 和按 `pool`（如指定）筛选的
 `gpus` 列表。每项包含 `agent_id`、`uuid`、`device_id`、`model`（没有对应 slot 时为 `null`）和
-`excluded`。采样时间为 Prometheus 抓取时间。master 不支持某组数据时返回 `unsupported`，
-读取失败时返回 master 的错误。
+`excluded`。采样时间为 Prometheus 抓取时间。
 
 查看本人任务的实测用量时，调用 `compute_usage`，传入 `kind`、`id` 和需要的指标，
 例如 `gpu_memory_used_bytes` 和 `gpu_power_watts`。

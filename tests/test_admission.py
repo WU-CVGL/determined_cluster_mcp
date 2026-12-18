@@ -1523,14 +1523,9 @@ def test_a_pool_without_the_usable_field_is_usable():
 GATEWAY_GPU_MEMORY = """{
   "agents": [{"id": "node01", "gpuTopology": {"gpus": [
     {"deviceId": 0, "uuid": "GPU-a", "excluded": false, "memory": {
-      "total": {"bytes": "51527024640", "sampledAt": "2026-11-17T12:57:05.742Z"},
-      "used": {"bytes": "0", "sampledAt": "2026-11-17T12:57:05.742Z"},
-      "free": null, "reserved": null}},
-    {"deviceId": 1, "uuid": "GPU-b", "excluded": false,
-     "memory": {"total": null, "used": null, "free": null, "reserved": null}},
-    {"deviceId": -1, "uuid": "GPU-x", "excluded": true, "memory": {
-      "total": null, "used": null,
-      "free": {"bytes": "1048576", "sampledAt": "2026-11-17T12:57:06Z"}, "reserved": null}}
+      "total": {"bytes": "51527024640", "sampledAt": "2026-11-17T12:57:05.742Z"}}},
+    {"deviceId": 1, "uuid": "GPU-b", "excluded": false, "memory": {"total": null}},
+    {"deviceId": -1, "uuid": "GPU-x", "excluded": true, "memory": {"total": null}}
   ]}}],
   "gpuMemoryQueriedAt": "2026-11-17T12:57:20Z"
 }"""
@@ -1602,14 +1597,13 @@ def test_gpu_memory_is_not_requested_by_default():
     assert client.calls[0] == ("api/v1/agents", {"limit": 0})
 
 
-def test_legacy_gpu_usage_is_omitted_even_for_a_busy_slot():
+def test_total_gpu_memory_does_not_make_a_busy_slot_available():
     measured, queried_at = gpu_memory_agent(occupied=2)
     client = MemoryClient([pool(total=2, used=2)], [measured], queried_at)
 
     report = ResourceInspector(client).resources(1, "gpu", include_gpu_memory=True)
 
     assert report["available"] is False
-    assert "used" not in report["gpu_memory"]["gpus"][0]
 
 
 def test_gpu_memory_of_other_pools_is_left_out():
@@ -1624,8 +1618,7 @@ def test_gpu_memory_of_other_pools_is_left_out():
     )["gpu_memory"]["gpus"]) == 3
 
 
-def test_a_master_without_gpu_memory_is_unsupported_not_unmeasured():
-    # An older master ignores includeGpuMemory and answers without gpuMemoryQueriedAt.
+def test_missing_gpu_memory_timestamp_fails_before_pool_query():
     measured, _ = gpu_memory_agent()
     for gpu in measured["gpuTopology"]["gpus"]:
         gpu.pop("memory")
@@ -1634,7 +1627,8 @@ def test_a_master_without_gpu_memory_is_unsupported_not_unmeasured():
     with pytest.raises(APIError) as caught:
         ResourceInspector(client).resources(1, "gpu", include_gpu_memory=True)
 
-    assert caught.value.code == "unsupported"
+    assert caught.value.code == "invalid_response"
+    assert len(client.calls) == 1
 
 
 def test_a_failed_gpu_memory_read_fails_the_request():
@@ -1653,6 +1647,8 @@ def test_a_failed_gpu_memory_read_fails_the_request():
     [
         {"bytes": "-1", "sampledAt": "2026-11-17T12:57:05Z"},
         {"bytes": "1.5", "sampledAt": "2026-11-17T12:57:05Z"},
+        {"bytes": str(2**63), "sampledAt": "2026-11-17T12:57:05Z"},
+        {"bytes": 100, "sampledAt": "2026-11-17T12:57:05Z"},
         {"bytes": True, "sampledAt": "2026-11-17T12:57:05Z"},
         {"bytes": "10"},
         {"sampledAt": "2026-11-17T12:57:05Z"},
@@ -1678,17 +1674,11 @@ def test_include_gpu_memory_must_be_a_boolean():
 # GpuPower as the gateway encodes it: watts are JSON numbers, a reading without a sample is null.
 GATEWAY_GPU_POWER = {
     "GPU-a": {
-        "draw": {"watts": 221.4, "sampledAt": "2026-11-17T12:57:05.742Z"},
         "limit": {"watts": 250, "sampledAt": "2026-11-17T12:57:05.742Z"},
         "maxLimit": {"watts": 350, "sampledAt": "2026-11-17T12:57:05.742Z"},
-        "defaultLimit": {"watts": 300, "sampledAt": "2026-11-17T12:57:05.742Z"},
-        "enforcedLimit": None,
     },
-    "GPU-b": {
-        "draw": {"watts": 0, "sampledAt": "2026-11-17T12:57:05.742Z"},
-        "limit": None, "defaultLimit": None, "enforcedLimit": None,
-    },
-    "GPU-x": {"draw": None, "limit": None, "defaultLimit": None, "enforcedLimit": None},
+    "GPU-b": {"limit": None, "maxLimit": None},
+    "GPU-x": {"limit": None, "maxLimit": None},
 }
 
 
@@ -1767,7 +1757,7 @@ def test_gpu_power_alone_leaves_out_gpu_memory():
     assert report["gpu_power"]["gpus"][0]["limit"]["watts"] == 250
 
 
-def test_a_master_with_memory_but_without_power_is_unsupported():
+def test_missing_gpu_power_timestamp_fails_before_pool_query():
     measured, queried_at = gpu_power_agent()
     client = ReadingsClient([pool(total=2)], [measured], queried_at, groups=("memory",))
 
@@ -1776,18 +1766,28 @@ def test_a_master_with_memory_but_without_power_is_unsupported():
             1, "gpu", include_gpu_memory=True, include_gpu_power=True
         )
 
-    assert caught.value.code == "unsupported"
+    assert caught.value.code == "invalid_response"
+    assert len(client.calls) == 1
     assert "power" in str(caught.value)
 
 
-def test_old_master_does_not_expose_draw_or_substitute_a_default_for_maximum():
+@pytest.mark.parametrize(
+    "group,fields",
+    [
+        ("memory", {}),
+        ("memory", {"total": None, "used": None, "free": None, "reserved": None}),
+        ("power", {"limit": None}),
+        ("power", {"limit": None, "maxLimit": None, "draw": None}),
+    ],
+)
+def test_gpu_specification_schema_mismatch_fails_before_pool_query(group, fields):
     measured, queried_at = gpu_power_agent()
-    del measured["gpuTopology"]["gpus"][0]["power"]["maxLimit"]
+    measured["gpuTopology"]["gpus"][0][group] = fields
     client = ReadingsClient([pool(total=2)], [measured], queried_at)
-    report = ResourceInspector(client).resources(include_gpu_power=True)
-    gpu = report["gpu_power"]["gpus"][0]
-    assert gpu["max_limit"] is None and gpu["limit"]["watts"] == 250
-    assert not {"draw", "default_limit", "enforced_limit"}.intersection(gpu)
+    with pytest.raises(APIError) as caught:
+        ResourceInspector(client).resources(**{f"include_gpu_{group}": True})
+    assert caught.value.code == "invalid_response"
+    assert len(client.calls) == 1
 
 
 def test_power_limits_do_not_make_a_busy_slot_available():
@@ -1802,6 +1802,7 @@ def test_power_limits_do_not_make_a_busy_slot_available():
 @pytest.mark.parametrize(
     "reading",
     [
+        {"watts": 10_001, "sampledAt": "2026-11-17T12:57:05Z"},
         {"watts": -1, "sampledAt": "2026-11-17T12:57:05Z"},
         {"watts": "250", "sampledAt": "2026-11-17T12:57:05Z"},
         {"watts": True, "sampledAt": "2026-11-17T12:57:05Z"},

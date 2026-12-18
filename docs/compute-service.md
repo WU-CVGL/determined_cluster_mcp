@@ -318,13 +318,12 @@ model is unreadable. None of these facts changes admission.
 `include_gpu_memory: true` adds `gpu_memory` with total memory per GPU in `total`
 (`{bytes, sampled_at}`). `include_gpu_power: true` adds `gpu_power` with the configured
 power limit in `limit` and the hardware maximum in `max_limit` (`{watts, sampled_at}`).
-A missing reading is `null`, including the maximum on older masters or exporters.
+An unavailable reading is `null`. Missing or extra GPU specification fields fail with `invalid_response`.
 
 Both groups use the same agents request as capacity. Each contains `queried_at` and a
 `gpus` list filtered by `pool` when supplied. Entries include `agent_id`, `uuid`,
 `device_id`, `model` (null for a GPU without a slot) and `excluded`. Sample times are
-Prometheus scrape times. An unsupported group returns `unsupported`. A failed read
-returns the master's error.
+Prometheus scrape times.
 
 For measured usage of your own task, call `compute_usage` with `kind`, `id` and metrics
 such as `gpu_memory_used_bytes` and `gpu_power_watts`.
